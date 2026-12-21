@@ -6,7 +6,7 @@ app=Flask(__name__)
 app.config['MAX_CONTENT_LENGTH']=16*1024*1024
 @app.get('/')
 def home():
-    return send_file(pathlib.Path(__file__).with_name('index.html'))
+    return send_file(pathlib.Path(__file__).with_name('server-index.html'))
 @app.get('/healthz')
 def health():
     return 'ok'
