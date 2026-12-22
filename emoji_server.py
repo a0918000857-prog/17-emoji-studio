@@ -84,3 +84,43 @@ def register_bot():
             print('Telegram registration retry',flush=True)
             time.sleep(5)
 threading.Thread(target=register_bot,daemon=True).start()
+
+import hashlib, secrets, urllib.parse
+def verified_user(raw):
+    pairs=dict(urllib.parse.parse_qsl(raw,keep_blank_values=True))
+    supplied=pairs.pop('hash','')
+    key=hmac.new(b'WebAppData',os.environ['BOT_TOKEN'].encode(),hashlib.sha256).digest()
+    check='\n'.join(k+'='+v for k,v in sorted(pairs.items()))
+    if not hmac.compare_digest(supplied,hmac.new(key,check.encode(),hashlib.sha256).hexdigest()): raise ValueError('Invalid session')
+    age=time.time()-int(pairs['auth_date'])
+    if age< -60 or age>3600: raise ValueError('Expired session')
+    return int(json.loads(pairs['user'])['id'])
+def upload_emoji(uid,blob):
+    boundary=secrets.token_hex(24)
+    chunks=[]
+    for k,v in {'user_id':str(uid),'sticker_format':'video'}.items():
+        chunks.append(('--'+boundary+'\r\nContent-Disposition: form-data; name="'+k+'"\r\n\r\n'+v+'\r\n').encode())
+    chunks.append(('--'+boundary+'\r\nContent-Disposition: form-data; name="sticker"; filename="emoji.webm"\r\nContent-Type: video/webm\r\n\r\n').encode()+blob+b'\r\n')
+    chunks.append(('--'+boundary+'--\r\n').encode())
+    req=urllib.request.Request('https://api.telegram.org/bot'+os.environ['BOT_TOKEN']+'/uploadStickerFile',data=b''.join(chunks),headers={'Content-Type':'multipart/form-data; boundary='+boundary})
+    with urllib.request.urlopen(req,timeout=20) as res: return json.load(res)['result']['file_id']
+@app.post('/api/emoji-pack')
+def create_emoji_pack():
+    try: uid=verified_user(request.form.get('initData',''))
+    except Exception: return jsonify(error='請從 Telegram 機器人重新開啟工坊'),401
+    files=request.files.getlist('stickers')
+    if not 1<=len(files)<=12: return jsonify(error='每次可建立 1 至 12 款表情'),400
+    title=request.form.get('title','我的專屬表情').strip()[:64] or '我的專屬表情'
+    blobs=[f.read(262145) for f in files]
+    if any(not b.startswith(b'\x1a\x45\xdf\xa3') or len(b)>262144 for b in blobs): return jsonify(error='表情檔案格式或大小不符'),400
+    try:
+        username=telegram('getMe',{})['result']['username']
+        name='e17_'+secrets.token_hex(8)+'_by_'+username
+        stickers=[{'sticker':upload_emoji(uid,b),'format':'video','emoji_list':['✨']} for b in blobs]
+        result=telegram('createNewStickerSet',{'user_id':uid,'name':name,'title':title,'stickers':stickers,'sticker_type':'custom_emoji'})
+        if not result.get('ok'): raise ValueError('Telegram rejected pack')
+        url='https://t.me/addemoji/'+name
+        try: telegram('sendMessage',{'chat_id':uid,'text':'你的專屬表情包已建立！點擊下方連結加入使用。','reply_markup':{'inline_keyboard':[[{'text':'加入我的表情包','url':url}]]}})
+        except Exception: pass
+        return jsonify(url=url)
+    except Exception: return jsonify(error='Telegram 未能建立表情包，請稍後再試或下載檔案手動上傳。'),502
