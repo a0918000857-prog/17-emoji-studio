@@ -124,3 +124,24 @@ def create_emoji_pack():
         except Exception: pass
         return jsonify(url=url)
     except Exception: return jsonify(error='Telegram 未能建立表情包，請稍後再試或下載檔案手動上傳。'),502
+
+@app.post('/api/quick-convert')
+def quick_convert():
+    f=request.files.get('media')
+    if not f: return jsonify(error='請選擇檔案'),400
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d); src=p/'input'; f.save(src)
+            kind=request.form.get('kind','emoji')
+            if kind=='sticker':
+                im=Image.open(src).convert('RGBA')
+                im.thumbnail((512,512),Image.Resampling.LANCZOS)
+                if max(im.size)<512:
+                    scale=512/max(im.size); im=im.resize(tuple(round(v*scale) for v in im.size),Image.Resampling.LANCZOS)
+                out=io.BytesIO(); im.save(out,format='WEBP',quality=85); out.seek(0)
+                return send_file(out,mimetype='image/webp',as_attachment=True,download_name='17-sticker.webp')
+            out=p/'emoji.webm'
+            subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(),'-y','-loglevel','error','-i',str(src),'-t','3','-vf','fps=30,scale=100:100:force_original_aspect_ratio=decrease,format=rgba,pad=100:100:(ow-iw)/2:(oh-ih)/2:color=black@0','-an','-c:v','libvpx-vp9','-pix_fmt','yuva420p','-auto-alt-ref','0','-b:v','0','-crf','40','-threads','2',str(out)],check=True,timeout=30)
+            if out.stat().st_size>262144: return jsonify(error='影片過大，請縮短影片'),422
+            return send_file(io.BytesIO(out.read_bytes()),mimetype='video/webm',as_attachment=True,download_name='17-emoji.webm')
+    except Exception: return jsonify(error='無法轉換此檔案'),422
