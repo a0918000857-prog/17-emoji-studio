@@ -68,3 +68,19 @@ def telegram_setup():
         telegram('setChatMenuButton',{'menu_button':{'type':'web_app','text':'動態表情工坊','web_app':{'url':STUDIO_URL}}})
         return jsonify(ok=True)
     except Exception: return jsonify(error='Telegram setup failed'),502
+
+# Register the webhook on worker startup, using credentials stored only in Render.
+import threading, time
+def register_bot():
+    if not os.environ.get('BOT_TOKEN') or not os.environ.get('BOT_WEBHOOK_SECRET'): return
+    for attempt in range(5):
+        try:
+            telegram('setWebhook',{'url':STUDIO_URL+'telegram/webhook','secret_token':os.environ['BOT_WEBHOOK_SECRET'],'allowed_updates':['message']})
+            telegram('setMyCommands',{'commands':[{'command':'start','description':'開始製作'},{'command':'templates','description':'精品模板'},{'command':'help','description':'使用教學'}]})
+            telegram('setChatMenuButton',{'menu_button':{'type':'web_app','text':'動態表情工坊','web_app':{'url':STUDIO_URL}}})
+            print('Telegram bot registration successful',flush=True)
+            return
+        except Exception:
+            print('Telegram registration retry',flush=True)
+            time.sleep(5)
+threading.Thread(target=register_bot,daemon=True).start()
