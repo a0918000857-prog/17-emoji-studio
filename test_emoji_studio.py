@@ -49,6 +49,21 @@ class TestStudio(unittest.TestCase):
         b=io.BytesIO();im.save(b,'PNG')
         with self.client.post('/api/export',data={'frames':[(io.BytesIO(b.getvalue()),f'{i:03}.png') for i in range(30)]}) as r:
             self.assertEqual(r.status_code,200);self.assertTrue(r.data.startswith(b'\x1a\x45\xdf\xa3'))
+    def test_webhook_start_direct_and_fallback(self):
+        data={'update_id':1001,'message':{'text':'/start','from':{'id':123},'chat':{'id':123,'type':'private'}}}
+        headers={'X-Telegram-Bot-Api-Secret-Token':'secret'}
+        with patch.dict(os.environ,{'BOT_WEBHOOK_SECRET':'secret'}),patch.object(s,'telegram',return_value={'ok':True}) as tg:
+            r=self.client.post('/telegram/webhook',json=data,headers=headers)
+            self.assertEqual(r.status_code,200)
+            self.assertEqual(tg.call_args.args[0],'sendMessage')
+            self.assertIn('keyboard',tg.call_args.args[1]['reply_markup'])
+            self.client.post('/telegram/webhook',json=data,headers=headers)
+            self.assertEqual(tg.call_count,1)
+        data['update_id']=1002
+        with patch.dict(os.environ,{'BOT_WEBHOOK_SECRET':'secret'}),patch.object(s,'telegram',side_effect=RuntimeError('test')):
+            r=self.client.post('/telegram/webhook',json=data,headers=headers)
+            self.assertEqual(r.json['method'],'sendMessage')
+            self.assertIn('keyboard',r.json['reply_markup'])
     def test_native_menu_new_and_append(self):
         def fake(method,data):
             if method=='getMe':return {'ok':True,'result':{'username':'studio_test_bot'}}
