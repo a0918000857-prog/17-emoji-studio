@@ -44,10 +44,12 @@ class V8(unittest.TestCase):
         self.counter+=1
         r=self.client.post('/telegram/webhook',headers={'X-Telegram-Bot-Api-Secret-Token':'testsecret'},json={'update_id':self.counter,'message':{'from':{'id':uid},'chat':{'id':uid,'type':'private'},**message}})
         self.assertEqual(r.status_code,200)
+        if r.is_json and r.json.get('method')=='sendMessage':self.sent.append(r.json)
     def tap(self,data,uid=123,chat=None):
         self.counter+=1
         r=self.client.post('/telegram/webhook',headers={'X-Telegram-Bot-Api-Secret-Token':'testsecret'},json={'update_id':self.counter,'callback_query':{'id':str(self.counter),'from':{'id':uid},'message':{'chat':{'id':uid if chat is None else chat,'type':'private'}},'data':data}})
         self.assertEqual(r.status_code,200)
+        if r.is_json and r.json.get('method')=='sendMessage':self.sent.append(r.json)
     def photo(self,uid=123,caption='😎'):
         self.post(uid,photo=[{'file_id':'photo'}],caption=caption)
     def active(self,uid=123):return self.registry.active(uid)

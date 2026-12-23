@@ -54,26 +54,61 @@ def telegram(method, data):
         print('Telegram '+method+' failed '+type(e).__name__,flush=True)
         raise RuntimeError('Telegram connection error') from None
 
-START_TEXT='拾柒表情工坊 V8.0\n直接傳送照片、影片或 GIF，即可製作並加入表情包。\n選擇「我的表情包」可切換目前追加的表情包。'
+START_TEXT='拾柒表情工坊 V8.0.1\n直接傳送照片、影片或 GIF，即可製作並加入表情包。\n選擇「我的表情包」可切換目前追加的表情包。'
 def main_keyboard():
     return v8.keyboard()
 
-# Process each authorized update in the live request. The free Render instance
-# previously acknowledged queued updates without reliably executing background jobs.
+# Keep Telegram processing in the request. Reply via the Bot API webhook
+# response itself, not a nested sendMessage network call. A threaded worker
+# leaves the health endpoint available even while media processing blocks.
 _seen={}
 _job_lock=__import__('threading').Lock()
+_user_locks=[__import__('threading').Lock() for _ in range(64)]
 
-def process_message(msg):
+class WebhookTransport:
+    def __init__(self):
+        self.reply=None
+        self.callback_ack=None
+    def __getattr__(self,name):
+        return getattr(sys.modules[__name__],name)
+    def telegram(self,method,data):
+        if method=='sendMessage':
+            # Progress messages are superseded by the final reply for this update.
+            self.reply={'method':'sendMessage',**data}
+            return {'ok':True}
+        if method=='answerCallbackQuery':
+            # A single webhook response supports one method. Prioritize the
+            # actionable chat reply; acknowledge directly only if no reply exists.
+            self.callback_ack={'method':method,**data}
+            return {'ok':True}
+        return telegram(method,data)
+    def response(self):
+        payload=self.reply or self.callback_ack
+        if payload:
+            print('Telegram webhook response prepared '+payload['method'],flush=True)
+            return jsonify(payload)
+        return '',200
+
+def process_message(msg,transport=None):
     chat=msg.get('chat',{})
+    target=transport or sys.modules[__name__]
     try:
-        native_message(msg)
+        native_message(msg,transport=transport)
         print('Telegram native message handled',flush=True)
     except Exception as e:
         print('Telegram native message failed '+type(e).__name__,flush=True)
         try:
-            telegram('sendMessage',{'chat_id':chat['id'],'text':str(e) if isinstance(e,MediaError) else '處理失敗，請確認格式、權限或稍後重試。'})
+            target.telegram('sendMessage',{'chat_id':chat['id'],'text':str(e) if isinstance(e,MediaError) else '處理失敗，請確認格式、權限或稍後重試。'})
         except Exception:
             print('Telegram error reply failed',flush=True)
+
+def claim_update(update_id):
+    with _job_lock:
+        if update_id is not None and update_id in _seen:return False
+        if update_id is not None:
+            if len(_seen)>=2000:_seen.pop(next(iter(_seen)))
+            _seen[update_id]=True
+        return True
 
 @app.post('/telegram/webhook')
 def telegram_webhook():
@@ -82,56 +117,37 @@ def telegram_webhook():
         return '',403
     data=request.get_json(silent=True) or {}
     callback=data.get('callback_query')
+    transport=WebhookTransport()
     if callback:
-        update_id=data.get('update_id')
-        with _job_lock:
-            if update_id is not None and update_id in _seen:return '',200
-            if update_id is not None:
-                if len(_seen)>=2000:_seen.pop(next(iter(_seen)))
-                _seen[update_id]=True
-        try:
-            v8.callback(sys.modules[__name__],callback)
-            print('Telegram V8 callback handled',flush=True)
-        except Exception as e:print('Telegram V8 callback failed '+type(e).__name__,flush=True)
-        return '',200
-    msg=data.get('message') or data.get('edited_message') or {}
+        uid=callback.get('from',{}).get('id')
+        if not isinstance(uid,int) or not claim_update(data.get('update_id')):return '',200
+        with _user_locks[uid%len(_user_locks)]:
+            try:
+                v8.callback(transport,callback)
+                print('Telegram V8 callback handled',flush=True)
+            except Exception as e:print('Telegram V8 callback failed '+type(e).__name__,flush=True)
+            return transport.response()
+    msg=data.get('message') or {}
     chat=msg.get('chat',{})
     raw=msg.get('text') or ''
     cmd=raw.strip().split(maxsplit=1)[0].split('@')[0].lower() if raw.strip() else ''
-    if not chat.get('id') or not msg.get('from'):
-        print('Telegram update ignored: no message',flush=True)
-        return '',200
+    uid=msg.get('from',{}).get('id')
+    if not chat.get('id') or not isinstance(uid,int):return '',200
     chat_type=chat.get('type')
     print('Telegram received '+('start' if cmd=='/start' else 'message')+' chat='+str(chat_type),flush=True)
     if chat_type!='private':
         if cmd=='/start':
             return jsonify(method='sendMessage',chat_id=chat['id'],text='請到本機器人的私人聊天視窗輸入 /start，使用拾柒表情工坊。')
         return '',200
-    update_id=data.get('update_id')
-    with _job_lock:
-        if update_id is not None and update_id in _seen:
-            print('Telegram duplicate update ignored',flush=True)
-            return '',200
-        if update_id is not None:
-            if len(_seen)>=2000: _seen.pop(next(iter(_seen)))
-            _seen[update_id]=True
-    if cmd in ('/start','/help'):
-        # Start/help respond immediately rather than waiting for media conversion.
-        _chat_states.pop(msg['from']['id'],None)
-        v8.clear(msg['from']['id'])
-        params={'chat_id':chat['id'],'text':START_TEXT,'reply_markup':main_keyboard()}
-        try:
-            telegram('sendMessage',params)
-            print('Telegram start reply sent directly',flush=True)
-            return '',200
-        except Exception:
-            # Official webhook-response mechanism: Telegram itself sends the response.
-            print('Telegram start reply using webhook response fallback',flush=True)
-            return jsonify(method='sendMessage',**params)
-    # Menu presses, title/link prompts, media conversions and pack operations
-    # now actually complete before acknowledging the update to Telegram.
-    process_message(msg)
-    return '',200
+    if chat['id']!=uid or not claim_update(data.get('update_id')):return '',200
+    with _user_locks[uid%len(_user_locks)]:
+        if cmd in ('/start','/help'):
+            _chat_states.pop(uid,None)
+            v8.clear(uid)
+            transport.telegram('sendMessage',{'chat_id':chat['id'],'text':START_TEXT,'reply_markup':main_keyboard()})
+        else:
+            process_message(msg,transport)
+        return transport.response()
 
 @app.get('/telegram/setup')
 def telegram_setup():
@@ -139,7 +155,7 @@ def telegram_setup():
     if not secret or not os.environ.get('BOT_TOKEN'): return jsonify(error='Bot credentials not configured'),503
     if not hmac.compare_digest(request.headers.get('Authorization',''),'Bearer '+secret): return '',403
     try:
-        telegram('setWebhook',{'url':STUDIO_URL+'telegram/webhook','secret_token':secret,'allowed_updates':['message','callback_query']})
+        telegram('setWebhook',{'url':STUDIO_URL+'telegram/webhook','secret_token':secret,'allowed_updates':['message','callback_query'],'max_connections':2})
         telegram('setMyCommands',{'commands':[{'command':'start','description':'開始製作'},{'command':'templates','description':'精品模板'},{'command':'help','description':'使用教學'},{'command':'studio','description':'進階工坊'},{'command':'new','description':'新建表情包'},{'command':'append','description':'追加表情'},{'command':'packs','description':'查看表情包'},{'command':'copy','description':'複製表情包'},{'command':'delete','description':'刪除表情'},{'command':'download','description':'整包下載'},{'command':'emoji','description':'動態表情轉換'},{'command':'sticker','description':'一般貼圖轉換'},{'command':'ai','description':'AI 圖片去背'},{'command':'rename','description':'重新命名表情包'},{'command':'cancel','description':'取消目前操作'},{'command':'mosaic','description':'拼圖 Emoji'},{'command':'original','description':'下載表情原始檔'},{'command':'backup','description':'備份我的表情包清單'},{'command':'restore','description':'恢復表情包清單'},{'command':'undo','description':'恢復最近刪除'}]})
         telegram('setChatMenuButton',{'menu_button':{'type':'web_app','text':'動態表情工坊','web_app':{'url':STUDIO_URL}}})
         return jsonify(ok=True)
@@ -151,7 +167,7 @@ def register_bot():
     if not os.environ.get('BOT_TOKEN') or not os.environ.get('BOT_WEBHOOK_SECRET'): return
     for attempt in range(5):
         try:
-            telegram('setWebhook',{'url':STUDIO_URL+'telegram/webhook','secret_token':os.environ['BOT_WEBHOOK_SECRET'],'allowed_updates':['message','callback_query']})
+            telegram('setWebhook',{'url':STUDIO_URL+'telegram/webhook','secret_token':os.environ['BOT_WEBHOOK_SECRET'],'allowed_updates':['message','callback_query'],'max_connections':2})
             telegram('setMyCommands',{'commands':[{'command':'start','description':'開始製作'},{'command':'templates','description':'精品模板'},{'command':'help','description':'使用教學'},{'command':'studio','description':'進階工坊'},{'command':'new','description':'新建表情包'},{'command':'append','description':'追加表情'},{'command':'packs','description':'查看表情包'},{'command':'copy','description':'複製表情包'},{'command':'delete','description':'刪除表情'},{'command':'download','description':'整包下載'},{'command':'emoji','description':'動態表情轉換'},{'command':'sticker','description':'一般貼圖轉換'},{'command':'ai','description':'AI 圖片去背'},{'command':'rename','description':'重新命名表情包'},{'command':'cancel','description':'取消目前操作'},{'command':'mosaic','description':'拼圖 Emoji'},{'command':'original','description':'下載表情原始檔'},{'command':'backup','description':'備份我的表情包清單'},{'command':'restore','description':'恢復表情包清單'},{'command':'undo','description':'恢復最近刪除'}]})
             telegram('setChatMenuButton',{'menu_button':{'type':'web_app','text':'動態表情工坊','web_app':{'url':STUDIO_URL}}})
             print('Telegram bot registration successful',flush=True)
@@ -366,7 +382,8 @@ def remember_pack(uid,name):
     items.insert(0,name)
     del items[10:]
 
-def legacy_native_message(msg):
+def legacy_native_message(msg,transport=None):
+    telegram=transport.telegram if transport else globals()['telegram']
     uid=msg['from']['id']; chat=msg['chat']['id']
     raw=msg.get('text') or msg.get('caption') or ''
     selected=_NORMAL_MENU.get(menu_key(raw))
@@ -487,8 +504,8 @@ def legacy_native_message(msg):
     native_document(chat,blob,filename,mime); _chat_states.pop(uid,None)
     return reply('處理完成。可下載成品，或回覆原素材使用 /new 名稱 建立表情包。')
 
-def native_message(msg):
-    if not v8.handle(sys.modules[__name__],msg):return legacy_native_message(msg)
+def native_message(msg,transport=None):
+    if not v8.handle(transport or sys.modules[__name__],msg):return legacy_native_message(msg,transport=transport)
 
 def native_file(fid):
     path=telegram('getFile',{'file_id':fid})['result']['file_path']

@@ -55,21 +55,18 @@ class TestStudio(unittest.TestCase):
         b=io.BytesIO();im.save(b,'PNG')
         with self.client.post('/api/export',data={'frames':[(io.BytesIO(b.getvalue()),f'{i:03}.png') for i in range(30)]}) as r:
             self.assertEqual(r.status_code,200);self.assertTrue(r.data.startswith(b'\x1a\x45\xdf\xa3'))
-    def test_webhook_start_direct_and_fallback(self):
+    def test_webhook_start_without_outbound_api(self):
         data={'update_id':1001,'message':{'text':'/start','from':{'id':123},'chat':{'id':123,'type':'private'}}}
         headers={'X-Telegram-Bot-Api-Secret-Token':'secret'}
-        with patch.dict(os.environ,{'BOT_WEBHOOK_SECRET':'secret'}),patch.object(s,'telegram',return_value={'ok':True}) as tg:
+        with patch.dict(os.environ,{'BOT_WEBHOOK_SECRET':'secret'}),patch.object(s,'telegram',side_effect=AssertionError('outbound API must not be used')) as tg:
             r=self.client.post('/telegram/webhook',json=data,headers=headers)
             self.assertEqual(r.status_code,200)
-            self.assertEqual(tg.call_args.args[0],'sendMessage')
-            self.assertIn('keyboard',tg.call_args.args[1]['reply_markup'])
-            self.client.post('/telegram/webhook',json=data,headers=headers)
-            self.assertEqual(tg.call_count,1)
-        data['update_id']=1002
-        with patch.dict(os.environ,{'BOT_WEBHOOK_SECRET':'secret'}),patch.object(s,'telegram',side_effect=RuntimeError('test')):
-            r=self.client.post('/telegram/webhook',json=data,headers=headers)
             self.assertEqual(r.json['method'],'sendMessage')
+            self.assertIn('V8.0.1',r.json['text'])
             self.assertIn('keyboard',r.json['reply_markup'])
+            duplicate=self.client.post('/telegram/webhook',json=data,headers=headers)
+            self.assertEqual(duplicate.data,b'')
+            tg.assert_not_called()
     def test_every_keyboard_button_through_webhook(self):
         headers={'X-Telegram-Bot-Api-Secret-Token':'secret'}
         msg={'from':{'id':123},'chat':{'id':123,'type':'private'}}
@@ -79,10 +76,10 @@ class TestStudio(unittest.TestCase):
                 label=label.replace('🖼','🖼️') if mode=='sticker' else label
                 response=self.client.post('/telegram/webhook',json={'update_id':2000+index,'message':{**msg,'text':label}},headers=headers)
                 self.assertEqual(response.status_code,200)
-                self.assertEqual(tg.call_count,index+1,mode)
-                self.assertEqual(tg.call_args.args[0],'sendMessage')
-                self.assertTrue(tg.call_args.args[1]['text'],mode)
-                if mode=='studio': self.assertIn('web_app',tg.call_args.args[1]['reply_markup']['inline_keyboard'][0][0])
+                self.assertEqual(tg.call_count,0,mode)
+                self.assertEqual(response.json['method'],'sendMessage')
+                self.assertTrue(response.json['text'],mode)
+                if mode=='studio': self.assertIn('web_app',response.json['reply_markup']['inline_keyboard'][0][0])
     def test_webhook_flow_media_and_pack(self):
         headers={'X-Telegram-Bot-Api-Secret-Token':'secret'}
         msg={'from':{'id':123},'chat':{'id':123,'type':'private'}}
@@ -92,8 +89,8 @@ class TestStudio(unittest.TestCase):
         with patch.dict(os.environ,{'BOT_WEBHOOK_SECRET':'secret'}),patch.object(s,'telegram',side_effect=fake) as tg,patch.object(s,'native_file',return_value=self.blob),patch.object(s,'upload_emoji',return_value='file'),patch.object(s,'native_document') as doc:
             def post(i,**kwargs):
                 return self.client.post('/telegram/webhook',json={'update_id':3000+i,'message':{**msg,**kwargs}},headers=headers)
-            self.assertEqual(post(1,text='✨ 動態表情').status_code,200)
-            self.assertIn('傳送',tg.call_args.args[1]['text'])
+            r=post(1,text='✨ 動態表情');self.assertEqual(r.status_code,200)
+            self.assertIn('傳送',r.json['text'])
             self.assertEqual(post(2,photo=[{'file_id':'p'}]).status_code,200)
             self.assertEqual(doc.call_args.args[3],'video/webm')
             self.assertEqual(post(3,text='📦 建立表情包').status_code,200)
