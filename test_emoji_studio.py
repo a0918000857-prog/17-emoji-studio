@@ -64,6 +64,42 @@ class TestStudio(unittest.TestCase):
             r=self.client.post('/telegram/webhook',json=data,headers=headers)
             self.assertEqual(r.json['method'],'sendMessage')
             self.assertIn('keyboard',r.json['reply_markup'])
+    def test_every_keyboard_button_through_webhook(self):
+        headers={'X-Telegram-Bot-Api-Secret-Token':'secret'}
+        msg={'from':{'id':123},'chat':{'id':123,'type':'private'}}
+        with patch.dict(os.environ,{'BOT_WEBHOOK_SECRET':'secret'}),patch.object(s,'telegram',return_value={'ok':True}) as tg:
+            for index,(label,mode) in enumerate(s.MENU.items()):
+                # Emulate actual Telegram text webhook, including emoji variation selectors.
+                label=label.replace('🖼','🖼️') if mode=='sticker' else label
+                response=self.client.post('/telegram/webhook',json={'update_id':2000+index,'message':{**msg,'text':label}},headers=headers)
+                self.assertEqual(response.status_code,200)
+                self.assertEqual(tg.call_count,index+1,mode)
+                self.assertEqual(tg.call_args.args[0],'sendMessage')
+                self.assertTrue(tg.call_args.args[1]['text'],mode)
+                if mode=='studio': self.assertIn('web_app',tg.call_args.args[1]['reply_markup']['inline_keyboard'][0][0])
+    def test_webhook_flow_media_and_pack(self):
+        headers={'X-Telegram-Bot-Api-Secret-Token':'secret'}
+        msg={'from':{'id':123},'chat':{'id':123,'type':'private'}}
+        def fake(method,data):
+            if method=='getMe': return {'ok':True,'result':{'username':'studio_test_bot'}}
+            return {'ok':True,'result':True}
+        with patch.dict(os.environ,{'BOT_WEBHOOK_SECRET':'secret'}),patch.object(s,'telegram',side_effect=fake) as tg,patch.object(s,'native_file',return_value=self.blob),patch.object(s,'upload_emoji',return_value='file'),patch.object(s,'native_document') as doc:
+            def post(i,**kwargs):
+                return self.client.post('/telegram/webhook',json={'update_id':3000+i,'message':{**msg,**kwargs}},headers=headers)
+            self.assertEqual(post(1,text='✨ 動態表情').status_code,200)
+            self.assertIn('傳送',tg.call_args.args[1]['text'])
+            self.assertEqual(post(2,photo=[{'file_id':'p'}]).status_code,200)
+            self.assertEqual(doc.call_args.args[3],'video/webm')
+            self.assertEqual(post(3,text='📦 建立表情包').status_code,200)
+            self.assertEqual(post(4,text='我的表情').status_code,200)
+            self.assertEqual(post(5,photo=[{'file_id':'p'}]).status_code,200)
+            create=[c.args[1] for c in tg.call_args_list if c.args[0]=='createNewStickerSet']
+            self.assertEqual(len(create),1);self.assertEqual(create[0]['title'],'我的表情')
+            name=create[0]['name']
+            self.assertEqual(post(6,text='➕ 追加表情').status_code,200)
+            self.assertEqual(post(7,text='https://t.me/addemoji/'+name).status_code,200)
+            self.assertEqual(post(8,photo=[{'file_id':'p'}]).status_code,200)
+            self.assertTrue(any(c.args[0]=='addStickerToSet' for c in tg.call_args_list))
     def test_native_menu_new_and_append(self):
         def fake(method,data):
             if method=='getMe':return {'ok':True,'result':{'username':'studio_test_bot'}}
