@@ -39,6 +39,21 @@ def export():
 import urllib.request, urllib.error, hmac
 STUDIO_URL='https://one7-emoji-export.onrender.com/'
 _JOB_CONTEXT=threading.local()
+class TelegramAPIError(MediaError):
+    def __init__(self,method,status,reason=''):
+        self.method,self.status,self.reason=method,status,reason
+        super().__init__('Telegram '+method+' 拒絕請求（'+str(status)+(('：'+reason) if reason else '')+'）。')
+
+def safe_telegram_error(body):
+    try:desc=str(json.loads(body).get('description',''))[:240]
+    except Exception:return ''
+    # Never emit credentials, links, raw numeric IDs or user-provided quoted text.
+    desc=desc.replace(os.environ.get('BOT_TOKEN') or '\x00','[redacted]')
+    desc=re.sub(r'https?://\S+','[link]',desc)
+    desc=re.sub(r'\b\d{5,}\b','[id]',desc)
+    desc=re.sub(r'["\'][^"\']*["\']','[value]',desc)
+    return re.sub(r'[^\x20-\x7e]','',desc)[:180]
+
 def telegram_http(label,path,body=None,headers=None,timeout=12,limit=2*1024*1024,file=False):
     started=time.monotonic()
     deadline=getattr(_JOB_CONTEXT,'deadline',None)
@@ -57,7 +72,9 @@ def telegram_http(label,path,body=None,headers=None,timeout=12,limit=2*1024*1024
         print('Telegram API '+label+' timed out',flush=True)
         raise MediaError('Telegram '+label+' 連線逾時，請稍後重試。') from None
     except HttpFailure as e:
-        print('Telegram API '+label+' failed HTTP '+str(e.status),flush=True)
+        reason=safe_telegram_error(e.body)
+        print('Telegram API '+label+' failed HTTP '+str(e.status)+(' '+reason if reason else ''),flush=True)
+        if e.status:raise TelegramAPIError(label,e.status,reason) from None
         raise MediaError('Telegram '+label+' 連線失敗，請確認素材或稍後重試。') from None
 
 def telegram(method,data):
@@ -66,7 +83,7 @@ def telegram(method,data):
     if method in ('sendMessage','sendDocument'):print('Telegram '+method+' accepted',flush=True)
     return result
 
-START_TEXT='拾柒表情工坊 V8.0.2\n直接傳送照片、影片或 GIF，即可製作並加入表情包。\n選擇「我的表情包」可切換目前追加的表情包。'
+START_TEXT='拾柒表情工坊 V8.0.3\n直接傳送照片、影片或 GIF，即可製作並加入表情包。\n選擇「我的表情包」可切換目前追加的表情包。'
 def main_keyboard():
     return v8.keyboard()
 
@@ -339,6 +356,24 @@ def upload_sticker(uid,blob,kind='video'):
     data=telegram_http('uploadStickerFile','uploadStickerFile',b''.join(chunks),{'Content-Type':'multipart/form-data; boundary='+boundary},timeout=20)
     return json.loads(data)['result']['file_id']
 
+def telegram_stickers(method,data,attachments):
+    if not attachments:return telegram(method,data)
+    if method not in ('createNewStickerSet','addStickerToSet'):raise ValueError('Unsupported sticker request')
+    boundary=__import__('secrets').token_hex(24)
+    chunks=[]
+    for k,v in data.items():
+        value=json.dumps(v,ensure_ascii=False) if isinstance(v,(dict,list,bool)) else str(v)
+        chunks.append(('--'+boundary+'\r\nContent-Disposition: form-data; name="'+k+'"\r\n\r\n'+value+'\r\n').encode())
+    for k,(blob,fmt) in attachments.items():
+        ext,mime={'video':('webm','video/webm'),'static':('png','image/png'),'animated':('tgs','application/gzip')}[fmt]
+        if fmt=='static' and blob.startswith(b'RIFF'):ext,mime='webp','image/webp'
+        chunks.append(('--'+boundary+'\r\nContent-Disposition: form-data; name="'+k+'"; filename="sticker.'+ext+'"\r\nContent-Type: '+mime+'\r\n\r\n').encode()+blob+b'\r\n')
+    chunks.append(('--'+boundary+'--\r\n').encode())
+    print('Telegram direct '+method+' formats='+','.join(fmt for _,fmt in attachments.values())+' bytes='+str(sum(len(b) for b,_ in attachments.values())),flush=True)
+    result=json.loads(telegram_http(method,method,b''.join(chunks),{'Content-Type':'multipart/form-data; boundary='+boundary},timeout=40))
+    if not result.get('ok'):raise TelegramAPIError(method,int(result.get('error_code',400)),safe_telegram_error(json.dumps(result).encode()))
+    return result
+
 def upload_emoji(uid,blob):return upload_sticker(uid,blob,'video')
 
 @app.post('/api/emoji-pack')
@@ -380,13 +415,100 @@ def v8_packs():
         return jsonify(packs=v8.REGISTRY.list(uid),active=active['name'] if active else None)
     except Exception:return jsonify(error='無法讀取表情包清單'),422
 
+# Short-lived random download capabilities for Telegram's native iOS download
+# dialog. Files live on the existing free instance, not a new storage service.
+_EXPORT_DIR=pathlib.Path(tempfile.mkdtemp(prefix='emoji-exports-'))
+_EXPORTS={}
+_EXPORT_LOCK=threading.Lock()
+_EXPORT_TTL=1800
+_EXPORT_LIMIT=16*1024*1024
+
+def clean_exports():
+    now=time.monotonic()
+    for token,item in list(_EXPORTS.items()):
+        if item['expires']<=now:
+            _EXPORTS.pop(token,None)
+            try:item['path'].unlink(missing_ok=True)
+            except OSError:pass
+
+def store_result(uid,blob,name,mime):
+    if not isinstance(uid,int) or not blob or len(blob)>_EXPORT_LIMIT:raise MediaError('檔案太大，無法建立暫存下載連結')
+    name=re.sub(r'[^A-Za-z0-9_.-]','_',pathlib.Path(name).name)[:100] or '17-result'
+    token=__import__('secrets').token_urlsafe(24)
+    with _EXPORT_LOCK:
+        clean_exports()
+        # Bound disk usage and avoid evicting a result that a user is saving.
+        if len(_EXPORTS)>=24 or sum(x['size'] for x in _EXPORTS.values())+len(blob)>80*1024*1024:raise MediaError('下載暫存空間已滿，請稍後重試')
+        path=_EXPORT_DIR/token;path.write_bytes(blob)
+        _EXPORTS[token]={'uid':uid,'name':name,'mime':mime,'path':path,'expires':time.monotonic()+_EXPORT_TTL,'size':len(blob)}
+    return token
+
+def get_result(token,uid=None):
+    with _EXPORT_LOCK:
+        clean_exports()
+        item=_EXPORTS.get(token)
+        if not item or (uid is not None and item['uid']!=uid):return None
+        try:return {**item,'blob':item['path'].read_bytes()}
+        except OSError:return None
+
+def download_url(token):return STUDIO_URL+'api/export-file/'+token
+
+@app.get('/api/export-file/<token>')
+def export_file(token):
+    item=get_result(token)
+    if not item:return '下載連結已過期，請重新轉換。',404
+    response=send_file(io.BytesIO(item['blob']),mimetype=item['mime'],as_attachment=True,download_name=item['name'],max_age=0)
+    response.headers['Cache-Control']='private, no-store'
+    response.headers['Access-Control-Allow-Origin']='https://web.telegram.org'
+    response.headers['X-Content-Type-Options']='nosniff'
+    return response
+
+@app.post('/api/export-cache')
+def export_cache():
+    try:uid=verified_user(request.form.get('initData',''))
+    except Exception:return jsonify(error='請從 Telegram 重新開啟工坊'),401
+    f=request.files.get('media')
+    if not f:return jsonify(error='未提供下載檔案'),400
+    blob=f.read(_EXPORT_LIMIT+1)
+    known=[(b'\x89PNG\r\n\x1a\n','png','image/png'),(b'RIFF','webp','image/webp'),(b'GIF8','gif','image/gif'),(b'\x1a\x45\xdf\xa3','webm','video/webm'),(b'PK\x03\x04','zip','application/zip')]
+    match=next(((ext,mime) for signature,ext,mime in known if blob.startswith(signature)),None)
+    if not match:return jsonify(error='不支援的下載檔案格式'),422
+    ext,mime=match
+    if ext=='webp' and blob[8:12]!=b'WEBP':return jsonify(error='不支援的下載檔案格式'),422
+    try:
+        stem=pathlib.Path(f.filename or '17-result').stem
+        name=stem+'.'+ext
+        token=store_result(uid,blob,name,mime)
+        return jsonify(token=token,url=download_url(token),name=name)
+    except MediaError as e:return jsonify(error=str(e)),422
+
+@app.post('/api/export-send')
+def export_send():
+    data=request.get_json(silent=True) or {}
+    try:uid=verified_user(data.get('initData',''))
+    except Exception:return jsonify(error='請從 Telegram 重新開啟工坊'),401
+    item=get_result(str(data.get('token','')),uid)
+    if not item:return jsonify(error='下載連結過期或無權使用，請重新轉換'),404
+    try:
+        native_document(uid,item['blob'],item['name'],item['mime'])
+        return jsonify(ok=True)
+    except MediaError as e:return jsonify(error=str(e)),502
+    except Exception:return jsonify(error='傳送失敗，仍可直接下載檔案'),502
+
 @app.post('/api/quick-convert')
 def quick_convert():
     f=request.files.get('media')
     if not f: return jsonify(error='請選擇檔案'),400
     try:
         blob,name,mime=convert_media(f.read(MAX_INPUT+1),request.form.get('kind','emoji'),request.form.get('background',''))
-        return send_file(io.BytesIO(blob),mimetype=mime,as_attachment=True,download_name=name)
+        r=send_file(io.BytesIO(blob),mimetype=mime,as_attachment=True,download_name=name)
+        try:
+            uid=verified_user(request.form.get('initData',''))
+            token=store_result(uid,blob,name,mime)
+            r.headers['X-Emoji-Download-Token']=token
+            r.headers['X-Emoji-Download-Name']=name
+        except Exception:pass
+        return r
     except MediaError as e: return jsonify(error=str(e)),422
     except Exception: return jsonify(error='無法轉換此檔案'),422
 
@@ -400,7 +522,7 @@ def pack_manage():
     try:
         name=pack_name(str(data.get('name','')))
         username=telegram('getMe',{})['result']['username']
-        owned=name.startswith('e17_'+str(uid)+'_') and name.endswith('_by_'+username)
+        owned=owns_pack(uid,name,username)
         action=data.get('action','view')
         if action!='view' and not owned: return jsonify(error='只能修改自己在新版工坊建立的表情包'),403
         if action=='rename':
@@ -435,7 +557,7 @@ def pack_append():
     if len(blob)>262144 or not blob.startswith(bytes.fromhex('1a45dfa3')): return jsonify(error='需要 256KB 以內的 WEBM'),400
     try:
         username=telegram('getMe',{})['result']['username']
-        if not name.startswith('e17_'+str(uid)+'_') or not name.endswith('_by_'+username): return jsonify(error='只能追加至本人新版表情包'),403
+        if not owns_pack(uid,name,username): return jsonify(error='只能追加至本人新版表情包'),403
         pack=telegram('getStickerSet',{'name':name})['result']
         if pack.get('sticker_type')!='custom_emoji': return jsonify(error='需要自訂表情包'),400
         result=telegram('addStickerToSet',{'user_id':uid,'name':name,'sticker':{'sticker':upload_emoji(uid,blob),'format':'video','emoji_list':['✨']}})
@@ -450,7 +572,7 @@ def pack_download():
     try:
         name=pack_name(str(data.get('name','')))
         username=telegram('getMe',{})['result']['username']
-        if not name.startswith('e17_'+str(uid)+'_') or not name.endswith('_by_'+username): return jsonify(error='僅支援下載本人新版表情包'),403
+        if not owns_pack(uid,name,username): return jsonify(error='僅支援下載本人新版表情包'),403
         pack=telegram('getStickerSet',{'name':name})['result']
         if len(pack['stickers'])>40: return jsonify(error='目前最多下載40款'),400
         out=io.BytesIO()
@@ -474,7 +596,7 @@ def pack_name(value):
 
 def new_pack_name(uid,bot):
     prefix='e17_'+str(uid)+'_'
-    suffix='_by_'+bot
+    suffix='_by_'+bot.lower()
     length=min(12,64-len(prefix)-len(suffix))
     if length<6: raise ValueError('Bot username too long')
     return prefix+secrets.token_hex(6)[:length]+suffix

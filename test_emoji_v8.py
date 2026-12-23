@@ -67,6 +67,31 @@ class V8(unittest.TestCase):
         self.tap('v8:select:'+self.registry.token(name));self.photo()
         self.assertEqual(len(self.packdb[name]['stickers']),3);self.assertEqual(len(self.packdb[other]['stickers']),1)
         self.assertEqual(sum(m=='createNewStickerSet' for m,d in self.calls),2)
+    def test_rejected_file_id_retries_direct_attachment(self):
+        original=self.tg;first=[True]
+        def bad_once(method,data):
+            if method=='createNewStickerSet' and first[0]:
+                first[0]=False
+                raise s.TelegramAPIError(method,400,'Bad Request: STICKER_FILE_INVALID')
+            return original(method,data)
+        def direct(method,data,attachments):
+            self.assertTrue(attachments)
+            self.assertEqual(data['stickers'][0]['sticker'],'attach://sticker_file_0')
+            blob,fmt=attachments['sticker_file_0'];self.assertEqual(fmt,'static')
+            self.assertEqual(Image.open(io.BytesIO(blob)).size,(100,100))
+            data={**data,'stickers':[{**data['stickers'][0],'sticker':'replacement_file'}]}
+            return original(method,data)
+        with patch.object(s,'telegram',side_effect=bad_once),patch.object(s,'telegram_stickers',side_effect=direct) as fallback:
+            self.photo()
+            self.assertTrue(self.active());fallback.assert_called_once()
+    def test_native_ai_download_link_preserves_alpha(self):
+        im=Image.new('RGBA',(64,64),(0,0,0,0));im.putpixel((32,32),(255,0,0,255));b=io.BytesIO();im.save(b,'PNG')
+        self.files['photo']=b.getvalue()
+        self.tap('v8:tool:ai');self.photo()
+        response=self.sent[-1];rows=response['reply_markup']['inline_keyboard']
+        url=next(x['url'] for row in rows for x in row if 'url' in x)
+        r=self.client.get('/api/export-file/'+url.rsplit('/',1)[-1]);self.assertEqual(r.status_code,200)
+        self.assertEqual(r.data,self.documents[-1][1]);self.assertEqual(Image.open(io.BytesIO(r.data)).getpixel((0,0))[3],0)
     def test_native_buttons(self):
         for label in v.ROOT_MENU:
             self.post(text=label);self.assertTrue(self.sent[-1]['text'])

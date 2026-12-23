@@ -48,6 +48,22 @@ class TestStudio(unittest.TestCase):
         self.assertEqual(r.status_code,200);self.assertEqual(r.mimetype,'video/webm')
         r=self.client.post('/api/quick-convert',data={'media':(io.BytesIO(b'bad'),'a.png'),'kind':'emoji'})
         self.assertEqual(r.status_code,422)
+    def test_transparent_download_and_chat_send(self):
+        im=Image.new('RGBA',(80,80),(0,0,0,0));ImageDraw.Draw(im).ellipse((20,20,60,60),fill='red')
+        b=io.BytesIO();im.save(b,'PNG');original=b.getvalue()
+        with patch.object(s,'verified_user',return_value=123):
+            r=self.client.post('/api/quick-convert',data={'media':(io.BytesIO(original),'alpha.png'),'kind':'png','initData':'signed'})
+            self.assertEqual(r.status_code,200);token=r.headers['X-Emoji-Download-Token']
+            dl=self.client.get('/api/export-file/'+token);self.assertEqual(dl.status_code,200);self.assertEqual(dl.data,r.data)
+            self.assertIn('attachment',dl.headers['Content-Disposition'])
+            self.assertEqual(dl.headers['Access-Control-Allow-Origin'],'https://web.telegram.org')
+            self.assertEqual(Image.open(io.BytesIO(dl.data)).getpixel((0,0))[3],0)
+            with patch.object(s,'native_document',return_value={'ok':True}) as doc:
+                self.assertEqual(self.client.post('/api/export-send',json={'token':token,'initData':'signed'}).status_code,200)
+                self.assertEqual(doc.call_args.args[1],dl.data)
+        with patch.object(s,'verified_user',return_value=999):
+            self.assertEqual(self.client.post('/api/export-send',json={'token':token,'initData':'signed'}).status_code,404)
+        self.assertEqual(self.client.get('/api/export-file/not-a-token').status_code,404)
     def test_auth(self):
         with patch.dict(os.environ,{'BOT_WEBHOOK_SECRET':'secret'}):
             self.assertEqual(self.client.post('/telegram/webhook',json={}).status_code,403)
@@ -64,7 +80,7 @@ class TestStudio(unittest.TestCase):
             r=self.client.post('/telegram/webhook',json=data,headers=headers)
             self.assertEqual(r.status_code,200)
             self.assertEqual(r.json['method'],'sendMessage')
-            self.assertIn('V8.0.2',r.json['text'])
+            self.assertIn('V8.0.3',r.json['text'])
             self.assertIn('keyboard',r.json['reply_markup'])
             duplicate=self.client.post('/telegram/webhook',json=data,headers=headers)
             self.assertEqual(duplicate.data,b'')

@@ -1,4 +1,4 @@
-# 拾柒表情工坊 V8.0.2
+# 拾柒表情工坊 V8.0.3
 
 ## Telegram 原生使用
 /start 後只需四個入口：製作表情、我的表情包、轉換與去背、進階動畫工坊。私人聊天直接傳圖片、影片或 GIF，首次自動建立自訂 Emoji 包，後續素材加入目前的包。用「我的表情包」切換目標，或選「建立新包」建立一般貼圖、自訂 Emoji、靜態適應色彩 Emoji。舊 V7 指令和 Mini App 三個獨立工作空間仍保留。
@@ -14,3 +14,5 @@
 
 ## 部署
 既有 Render Gunicorn 服務；環境變數 BOT_TOKEN、BOT_WEBHOOK_SECRET，請透過秘密變數配置，不進入版本控制。Telegram webhook 接收 message 與 callback_query。無新增付費服務。
+
+- iOS Mini App 匯出：可用 Telegram 原生 downloadFile、傳回本人 Telegram 聊天、HTTPS 暫存原檔連結（30 分鐘有效），保留透明 PNG；短期檔案以不可猜測權杖分享，傳回聊天必須驗證帳號。建立包的原有上傳方式保留，確定收到 API 400 才嘗試官方 multipart 直接上傳備援。

@@ -74,11 +74,11 @@ def convert_for_pack(s,uid,blob,kind,adaptive=False,emoji=None,background=False)
         with Image.open(io.BytesIO(blob)) as img:still=getattr(img,'n_frames',1)==1
     except OSError:still=False
     if still:
-        fid=s.upload_sticker(uid,make_static(blob,kind,adaptive),'static')
-        return {'sticker':fid,'format':'static','emoji_list':emojis}
+        data=make_static(blob,kind,adaptive)
+        return {'sticker':s.upload_sticker(uid,data,'static'),'_blob':data,'format':'static','emoji_list':emojis}
     if adaptive:raise MediaError('適應色彩表情目前請使用透明靜態圖片')
     result,_,_=convert_media(blob,'emoji' if kind=='custom_emoji' else 'video_sticker')
-    return {'sticker':s.upload_sticker(uid,result,'video'),'format':'video','emoji_list':emojis}
+    return {'sticker':s.upload_sticker(uid,result,'video'),'_blob':result,'format':'video','emoji_list':emojis}
 
 class Workflow:
     def __init__(self,s,uid,chat):
@@ -161,18 +161,64 @@ class Workflow:
             blob=self.s.native_file(m['file_id'])
             st=convert_for_pack(self.s,self.uid,blob,kind,adaptive,caption_emoji(raw),bg)
         return self.add_stickers([st],kind,adaptive,active,custom_title)
+    def send_stickers(self,method,args,stickers,kind,adaptive):
+        def request(items,direct=False):
+            attachments={};payload=[]
+            for i,st in enumerate(items):
+                item={k:v for k,v in st.items() if k!='_blob'}
+                if '_blob' in st and (direct or not item.get('sticker')):
+                    key='sticker_file_'+str(i)
+                    attachments[key]=(st['_blob'],st['format'])
+                    item['sticker']='attach://'+key
+                payload.append(item)
+            fields={**args}
+            fields['stickers' if method=='createNewStickerSet' else 'sticker']=payload if method=='createNewStickerSet' else payload[0]
+            return self.s.telegram_stickers(method,fields,attachments) if attachments else self.s.telegram(method,fields)
+        try:return request(stickers)
+        except Exception as e:
+            # Only retry a definite Telegram rejection, never timeouts or ambiguous
+            # outcomes; preserve the pack name to avoid creating duplicates.
+            if getattr(e,'status',None)!=400:raise
+            reason=str(getattr(e,'reason','')).upper()
+            if 'EMOJI_INVALID' in reason:
+                return request([{**st,'emoji_list':['✨']} for st in stickers])
+            if any(st.get('_blob') for st in stickers) and not any(x in reason for x in ('USER_ID','STICKERSET_NAME','STICKERSET_INVALID','TOO_MUCH')):
+                try:return request(stickers,direct=True)
+                except Exception as direct_error:
+                    if getattr(direct_error,'status',None)!=400:raise
+                    reason=str(getattr(direct_error,'reason','')).upper()
+            if any(x in reason for x in ('STICKER_PNG','STICKER_FILE_INVALID','WRONG FILE IDENTIFIER','STICKER_INVALID','IMAGE DIMENSION')) and any(st.get('format')=='static' and '_blob' in st for st in stickers):
+                normalized=[]
+                for st in stickers:
+                    if st.get('format')=='static' and '_blob' in st:
+                        b=io.BytesIO();load_image(st['_blob']).save(b,'PNG',optimize=True)
+                        if len(b.getvalue())<=512*1024:normalized.append({**st,'_blob':b.getvalue()})
+                        else:normalized.append(st)
+                    else:normalized.append(st)
+                try:return request(normalized,direct=True)
+                except Exception as second:
+                    if getattr(second,'status',None)!=400 or adaptive:raise
+                    reason2=str(getattr(second,'reason','')).upper()
+                    if not any(x in reason2 for x in ('STICKER_PNG','STICKER_FILE_INVALID','WRONG FILE IDENTIFIER','STICKER_INVALID','IMAGE DIMENSION')):raise
+                    converted=[]
+                    for st in normalized:
+                        if st.get('format')=='static' and '_blob' in st:
+                            blob,_,_=convert_media(st['_blob'],'emoji' if kind=='custom_emoji' else 'video_sticker')
+                            converted.append({**st,'_blob':blob,'format':'video'})
+                        else:converted.append(st)
+                    return request(converted,direct=True)
+            raise
     def add_stickers(self,stickers,kind,adaptive,active=None,title=None):
         if active:
             name=active['name'];self.owns(name)
-            # Telegram enforces total pack size; never switch to another pack silently.
-            for st in stickers:self.s.telegram('addStickerToSet',{'user_id':self.uid,'name':name,'sticker':st})
+            for st in stickers:self.send_stickers('addStickerToSet',{'user_id':self.uid,'name':name},[st],kind,adaptive)
             new=False;title=active['title']
         else:
             name=self.s.new_pack_name(self.uid,self.bot_name())
             title=(title or ('我的 Emoji' if kind=='custom_emoji' else '我的貼圖'))[:64]
-            args={'user_id':self.uid,'name':name,'title':title,'stickers':stickers,'sticker_type':kind}
+            args={'user_id':self.uid,'name':name,'title':title,'sticker_type':kind}
             if adaptive:args['needs_repainting']=True
-            self.s.telegram('createNewStickerSet',args);new=True
+            self.send_stickers('createNewStickerSet',args,stickers,kind,adaptive);new=True
         p=REGISTRY.remember(self.uid,name,title,kind,adaptive,select=True)
         clear(self.uid);self.s._chat_states.pop(self.uid,None)
         rows=[[{'text':'開啟表情包','url':link_for(name,kind)}],
@@ -268,15 +314,27 @@ class Workflow:
         if not m:raise MediaError('請傳送素材')
         self.send('正在轉換…')
         raw=self.s.native_file(m['file_id']);blob,name,mime=convert_media(raw,'png' if mode=='ai' else mode,'ai' if mode=='ai' else '')
-        result=self.s.native_document(self.chat,blob,name,mime)
+        # Keep a short-lived HTTPS download in addition to the Telegram
+        # document, so iOS users can save the exact transparent output bytes.
+        rows=[]
+        try:
+            download=self.s.download_url(self.s.store_result(self.uid,blob,name,mime))
+            rows.append([{'text':'下載／儲存原檔','url':download}])
+        except Exception:pass
+        try:result=self.s.native_document(self.chat,blob,name,mime)
+        except Exception:
+            if rows:
+                clear(self.uid);return self.send('已產生檔案，但 Telegram 傳檔失敗。請使用下載連結儲存（30 分鐘有效）。',rows)
+            raise
         clear(self.uid)
         doc=(result or {}).get('result',{}).get('document',{}) if isinstance(result,dict) else {}
         if mode=='ai' and doc.get('file_id'):
             token=secrets.token_hex(8)
             if len(PENDING)>=500:PENDING.pop(next(iter(PENDING)))
             PENDING[token]=(self.uid,doc['file_id'],time.monotonic()+900)
-            return self.send('去背完成。可以下載透明圖片，或直接加入目前表情包。',[[button('加入表情包','v8:addresult:'+token)]])
-        return self.send('轉換完成。可繼續製作表情，或選其他工具。')
+            rows.append([button('加入表情包','v8:addresult:'+token)])
+            return self.send('去背完成。透明 PNG 已傳回聊天，亦可下載原檔（連結 30 分鐘有效）或加入目前表情包。',rows)
+        return self.send('轉換完成。請儲存聊天中的檔案，或使用下載連結（30 分鐘有效）。',rows)
 
 def callback(s,query):
     msg=query.get('message',{});chat=msg.get('chat',{});uid=query.get('from',{}).get('id')
