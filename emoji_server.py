@@ -33,15 +33,33 @@ def export():
     except Exception:
         return jsonify(error='Encoding failed; please retry'),500
 
-import urllib.request, hmac
+import urllib.request, urllib.error, hmac
 STUDIO_URL='https://one7-emoji-export.onrender.com/'
 def telegram(method, data):
     token=os.environ.get('BOT_TOKEN','')
     req=urllib.request.Request('https://api.telegram.org/bot'+token+'/'+method,data=json.dumps(data).encode(),headers={'Content-Type':'application/json'})
-    with urllib.request.urlopen(req,timeout=12) as res:
-        result=json.load(res)
-        if not result.get('ok'): raise RuntimeError('Telegram rejected request')
-        return result
+    try:
+        with urllib.request.urlopen(req,timeout=12) as res:
+            result=json.load(res)
+            if not result.get('ok'): raise RuntimeError('Telegram rejected request')
+            if method in ('sendMessage','sendDocument'):
+                print('Telegram '+method+' accepted',flush=True)
+            return result
+    except urllib.error.HTTPError as e:
+        # Log only the API method and HTTP status; no tokens, chat IDs or user text.
+        print('Telegram '+method+' failed HTTP '+str(e.code),flush=True)
+        raise RuntimeError('Telegram API error') from None
+    except Exception as e:
+        print('Telegram '+method+' failed '+type(e).__name__,flush=True)
+        raise RuntimeError('Telegram connection error') from None
+
+START_TEXT='拾柒表情工坊 V7.0\n請選擇下方功能，或直接傳送照片、影片、GIF。\n也可使用進階動畫工坊。'
+def main_keyboard():
+    return {'keyboard':[[{'text':a},{'text':b}] for a,b in (
+        ('✨ 動態表情','🖼 一般貼圖'),('✂️ AI 圖片去背','📦 建立表情包'),
+        ('➕ 追加表情','📋 管理表情包'),('📁 複製表情包','⬇️ 整包下載'),
+        ('🎨 進階動畫工坊','取消'))], 'resize_keyboard':True}
+
 # Process slow conversions away from the HTTP worker. Bounded and deduplicated
 # within the running instance; no extra Render services or persistent database.
 _jobs=queue.Queue(maxsize=12)
@@ -55,7 +73,7 @@ def process_message(msg):
     except Exception as e:
         try:
             telegram('sendMessage',{'chat_id':chat['id'],'text':str(e) if isinstance(e,MediaError) else '處理失敗，請確認格式、權限或稍後重試。'})
-        except Exception: pass
+        except Exception: print('Telegram error reply failed',flush=True)
 
 def job_worker():
     while True:
@@ -69,16 +87,43 @@ def telegram_webhook():
     if not secret or not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''),secret):
         return '',403
     data=request.get_json(silent=True) or {}
-    msg=data.get('message',{})
-    if msg.get('chat',{}).get('type')!='private' or not msg.get('from'): return '',200
+    msg=data.get('message') or data.get('edited_message') or {}
+    chat=msg.get('chat',{})
+    raw=msg.get('text') or ''
+    cmd=raw.strip().split(maxsplit=1)[0].split('@')[0].lower() if raw.strip() else ''
+    if not chat.get('id') or not msg.get('from'):
+        print('Telegram update ignored: no message',flush=True)
+        return '',200
+    chat_type=chat.get('type')
+    print('Telegram received '+('start' if cmd=='/start' else 'message')+' chat='+str(chat_type),flush=True)
+    if chat_type!='private':
+        if cmd=='/start':
+            return jsonify(method='sendMessage',chat_id=chat['id'],text='請到本機器人的私人聊天視窗輸入 /start，使用拾柒表情工坊。')
+        return '',200
     update_id=data.get('update_id')
     with _job_lock:
-        if update_id is not None and update_id in _seen: return '',200
-        try: _jobs.put_nowait(msg)
-        except queue.Full: return '',503
+        if update_id is not None and update_id in _seen:
+            print('Telegram duplicate update ignored',flush=True)
+            return '',200
         if update_id is not None:
             if len(_seen)>=2000: _seen.pop(next(iter(_seen)))
             _seen[update_id]=True
+    if cmd in ('/start','/help'):
+        # Start/help respond immediately rather than waiting for media conversion.
+        _chat_states.pop(msg['from']['id'],None)
+        params={'chat_id':chat['id'],'text':START_TEXT,'reply_markup':main_keyboard()}
+        try:
+            telegram('sendMessage',params)
+            print('Telegram start reply sent directly',flush=True)
+            return '',200
+        except Exception:
+            # Official webhook-response mechanism: Telegram itself sends the response.
+            print('Telegram start reply using webhook response fallback',flush=True)
+            return jsonify(method='sendMessage',**params)
+    try: _jobs.put_nowait(msg)
+    except queue.Full:
+        with _job_lock: _seen.pop(update_id,None)
+        return '',503
     return '',200
 
 @app.get('/telegram/setup')
@@ -103,6 +148,12 @@ def register_bot():
             telegram('setMyCommands',{'commands':[{'command':'start','description':'開始製作'},{'command':'templates','description':'精品模板'},{'command':'help','description':'使用教學'},{'command':'studio','description':'進階工坊'},{'command':'new','description':'新建表情包'},{'command':'append','description':'追加表情'},{'command':'packs','description':'查看表情包'},{'command':'copy','description':'複製表情包'},{'command':'delete','description':'刪除表情'},{'command':'download','description':'整包下載'},{'command':'emoji','description':'動態表情轉換'},{'command':'sticker','description':'一般貼圖轉換'},{'command':'ai','description':'AI 圖片去背'},{'command':'rename','description':'重新命名表情包'},{'command':'cancel','description':'取消目前操作'}]})
             telegram('setChatMenuButton',{'menu_button':{'type':'web_app','text':'動態表情工坊','web_app':{'url':STUDIO_URL}}})
             print('Telegram bot registration successful',flush=True)
+            try:
+                identity=telegram('getMe',{})['result'].get('username','')
+                if re.fullmatch(r'[A-Za-z0-9_]+',identity): print('Telegram bot username @'+identity,flush=True)
+                info=telegram('getWebhookInfo',{})['result']
+                print('Telegram webhook pending='+str(info.get('pending_update_count',0))+' last_error_present='+str(bool(info.get('last_error_message'))),flush=True)
+            except Exception: print('Telegram registration status diagnostics unavailable',flush=True)
             return
         except Exception:
             print('Telegram registration retry',flush=True)
@@ -292,7 +343,7 @@ def native_message(msg):
             ('✨ 動態表情','🖼 一般貼圖'),('✂️ AI 圖片去背','📦 建立表情包'),
             ('➕ 追加表情','📋 管理表情包'),('📁 複製表情包','⬇️ 整包下載'),
             ('🎨 進階動畫工坊','取消'))]
-        markup={'inline_keyboard':[[{'text':'開啟進階動畫工坊','web_app':{'url':STUDIO_URL}}]]} if studio else {'keyboard':keyboard,'resize_keyboard':True,'is_persistent':True}
+        markup={'inline_keyboard':[[{'text':'開啟進階動畫工坊','web_app':{'url':STUDIO_URL}}]]} if studio else main_keyboard()
         return telegram('sendMessage',{'chat_id':chat,'text':body,'reply_markup':markup})
     def bot_name(): return telegram('getMe',{})['result']['username']
     def owned(name):
