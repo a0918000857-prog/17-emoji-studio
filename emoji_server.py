@@ -1,5 +1,7 @@
 import io, os, subprocess, tempfile, zipfile, pathlib, json, re, unicodedata, sys
 import emoji_v8 as v8
+import queue, threading, time
+from bounded_http import fetch as bounded_fetch, HttpFailure
 from emoji_features import convert_media, MediaError, MAX_INPUT
 from flask import Flask, request, send_file, jsonify
 from PIL import Image
@@ -36,25 +38,35 @@ def export():
 
 import urllib.request, urllib.error, hmac
 STUDIO_URL='https://one7-emoji-export.onrender.com/'
-def telegram(method, data):
+_JOB_CONTEXT=threading.local()
+def telegram_http(label,path,body=None,headers=None,timeout=12,limit=2*1024*1024,file=False):
+    started=time.monotonic()
+    deadline=getattr(_JOB_CONTEXT,'deadline',None)
+    if deadline is not None:
+        remaining=deadline-started
+        if remaining<1:raise MediaError('工作已超過處理時間，請先確認表情包是否已更新，再重新操作。')
+        timeout=min(timeout,max(1,int(remaining)))
+    print('Telegram API '+label+' begin',flush=True)
     token=os.environ.get('BOT_TOKEN','')
-    req=urllib.request.Request('https://api.telegram.org/bot'+token+'/'+method,data=json.dumps(data).encode(),headers={'Content-Type':'application/json'})
+    base='https://api.telegram.org/'+('file/bot' if file else 'bot')+token+'/'
     try:
-        with urllib.request.urlopen(req,timeout=12) as res:
-            result=json.load(res)
-            if not result.get('ok'): raise RuntimeError('Telegram rejected request')
-            if method in ('sendMessage','sendDocument'):
-                print('Telegram '+method+' accepted',flush=True)
-            return result
-    except urllib.error.HTTPError as e:
-        # Log only the API method and HTTP status; no tokens, chat IDs or user text.
-        print('Telegram '+method+' failed HTTP '+str(e.code),flush=True)
-        raise RuntimeError('Telegram API error') from None
-    except Exception as e:
-        print('Telegram '+method+' failed '+type(e).__name__,flush=True)
-        raise RuntimeError('Telegram connection error') from None
+        result=bounded_fetch(base+path,body,headers,timeout,limit)
+        print('Telegram API '+label+' completed '+str(round(time.monotonic()-started,2))+'s',flush=True)
+        return result
+    except TimeoutError:
+        print('Telegram API '+label+' timed out',flush=True)
+        raise MediaError('Telegram '+label+' 連線逾時，請稍後重試。') from None
+    except HttpFailure as e:
+        print('Telegram API '+label+' failed HTTP '+str(e.status),flush=True)
+        raise MediaError('Telegram '+label+' 連線失敗，請確認素材或稍後重試。') from None
 
-START_TEXT='拾柒表情工坊 V8.0.1\n直接傳送照片、影片或 GIF，即可製作並加入表情包。\n選擇「我的表情包」可切換目前追加的表情包。'
+def telegram(method,data):
+    result=json.loads(telegram_http(method,method,json.dumps(data).encode(),{'Content-Type':'application/json'}))
+    if not result.get('ok'):raise MediaError('Telegram 拒絕 '+method+' 操作')
+    if method in ('sendMessage','sendDocument'):print('Telegram '+method+' accepted',flush=True)
+    return result
+
+START_TEXT='拾柒表情工坊 V8.0.2\n直接傳送照片、影片或 GIF，即可製作並加入表情包。\n選擇「我的表情包」可切換目前追加的表情包。'
 def main_keyboard():
     return v8.keyboard()
 
@@ -110,6 +122,118 @@ def claim_update(update_id):
             _seen[update_id]=True
         return True
 
+# Long tasks are queued only after a real worker has been started. The
+# request returns a visible receipt; /status is independent from external APIs.
+_JOB_QUEUE=queue.Queue(maxsize=4)
+_JOBS={}
+_JOBS_LOCK=threading.Lock()
+_job_thread=None
+
+def job_status(uid):
+    with _JOBS_LOCK:
+        j=_JOBS.get(uid)
+        if j and j['state'] in ('queued','running'):
+            elapsed=int(time.monotonic()-j.get('started',j.get('queued',time.monotonic())))
+            return {'chat_id':uid,'text':'⏳ '+('已排隊' if j['state']=='queued' else '正在處理素材或表情包')+f'（{elapsed} 秒）。可按下方查看進度；請勿重複傳送。','reply_markup':{'inline_keyboard':[[{'text':'查看進度','callback_data':'v8:status'}]]}}
+        if j and j.get('reply') and time.monotonic()-j['finished']<1800:return dict(j['reply'])
+    return {'chat_id':uid,'text':'目前沒有可查詢的處理紀錄。若服務曾重啟，請先檢查表情包有否新增，再重新傳送素材。','reply_markup':main_keyboard()}
+
+def job_busy(uid):
+    with _JOBS_LOCK:return _JOBS.get(uid,{}).get('state') in ('queued','running')
+
+def run_job(uid,event,callback,job_id):
+    transport=WebhookTransport()
+    with _JOBS_LOCK:_JOBS[uid].update(state='running',started=time.monotonic())
+    _JOB_CONTEXT.deadline=time.monotonic()+180
+    print('Telegram job started '+job_id,flush=True)
+    try:
+        if callback:v8.callback(transport,event)
+        else:process_message(event,transport)
+        result=dict(transport.reply or {'method':'sendMessage','chat_id':uid,'text':'處理完成。請檢查收到的檔案或表情包。'})
+        result.pop('method',None)
+    except Exception as e:
+        print('Telegram job failed '+type(e).__name__,flush=True)
+        result={'chat_id':uid,'text':'處理失敗，請稍後重試。'}
+    _JOB_CONTEXT.deadline=None
+    with _JOBS_LOCK:
+        j=_JOBS.get(uid)
+        if j and j['id']==job_id:j.update(state='done',reply=result,finished=time.monotonic())
+    print('Telegram job finished '+job_id,flush=True)
+    # The result is available via /status even when outbound delivery fails.
+    try:telegram('sendMessage',result)
+    except Exception:print('Telegram job result push failed; status available',flush=True)
+
+def job_worker():
+    print('Telegram job worker ready',flush=True)
+    while True:
+        uid,event,callback,job_id=_JOB_QUEUE.get()
+        try:run_job(uid,event,callback,job_id)
+        except Exception as e:
+            print('Telegram job worker error '+type(e).__name__,flush=True)
+            with _JOBS_LOCK:
+                if _JOBS.get(uid,{}).get('id')==job_id:
+                    _JOBS[uid].update(state='done',reply={'chat_id':uid,'text':'工作中斷，請稍後重試。'},finished=time.monotonic())
+        finally:_JOB_QUEUE.task_done()
+
+def enqueue_job(uid,event,callback=False):
+    global _job_thread
+    with _JOBS_LOCK:
+        if _JOBS.get(uid,{}).get('state') in ('queued','running'):return False
+        if not _job_thread or not _job_thread.is_alive():
+            _job_thread=threading.Thread(target=job_worker,daemon=True,name='telegram-jobs');_job_thread.start()
+        if len(_JOBS)>=200:
+            for k,j in list(_JOBS.items()):
+                if j['state']=='done':_JOBS.pop(k,None)
+                if len(_JOBS)<150:break
+        job_id=__import__('secrets').token_hex(4)
+        _JOBS[uid]={'state':'queued','id':job_id,'queued':time.monotonic()}
+        try:_JOB_QUEUE.put_nowait((uid,event,callback,job_id))
+        except queue.Full:
+            _JOBS.pop(uid,None);return False
+    print('Telegram job queued '+job_id,flush=True)
+    return True
+
+_ACK_QUEUE=queue.Queue(maxsize=12)
+_ack_thread=None
+_ack_lock=threading.Lock()
+def callback_ack_worker():
+    while True:
+        callback_id=_ACK_QUEUE.get()
+        try:telegram_http('answerCallbackQuery','answerCallbackQuery',json.dumps({'callback_query_id':callback_id}).encode(),{'Content-Type':'application/json'},timeout=3)
+        except Exception:pass
+        finally:_ACK_QUEUE.task_done()
+def schedule_callback_ack(callback_id):
+    global _ack_thread
+    if app.config.get('TEST_SYNC_JOBS') or not callback_id:return
+    with _ack_lock:
+        if not _ack_thread or not _ack_thread.is_alive():
+            _ack_thread=threading.Thread(target=callback_ack_worker,daemon=True,name='telegram-callback-ack');_ack_thread.start()
+        try:_ACK_QUEUE.put_nowait(callback_id)
+        except queue.Full:pass
+
+def slow_message(msg):
+    raw=(msg.get('text') or '').strip();uid=msg['from']['id']
+    if v8.media_of(msg) or v8.media_of(msg.get('reply_to_message') or {}):return True
+    if any(e.get('type')=='custom_emoji' for e in msg.get('entities',[])):return True
+    if menu_key(raw) in {menu_key(k) for k in list(v8.ROOT_MENU)+list(MENU)}:return False
+    parts=raw.split(maxsplit=1);cmd=parts[0].split('@')[0].lower() if parts else '';arg=parts[1] if len(parts)>1 else ''
+    if cmd in ('/start','/help','/status','/cancel','/studio','/templates','/new','/mosaic','/restore','/original','/about','/emoji','/sticker','/ai','/png','/webp','/gif','/video_sticker'):return False
+    if cmd in ('/packs','/copy','/download','/append','/rename','/delete') and not arg:return False
+    if cmd.startswith('/'):return True
+    if raw.startswith(('https://t.me/addemoji/','https://t.me/addstickers/')):return True
+    mode,_=v8.state(uid);legacy,_=read_state(uid)
+    return mode in ('import','restore','rename','delete','reorder','emojiedit','tool') or legacy in ('append_input','packs_input','copy_input','download_input','rename_input','delete_input')
+
+def dispatch_slow(uid,event,callback,transport):
+    if app.config.get('TEST_SYNC_JOBS'):return False
+    if job_busy(uid):
+        transport.telegram('sendMessage',job_status(uid));return True
+    if enqueue_job(uid,event,callback):
+        transport.telegram('sendMessage',{'chat_id':uid,'text':'⏳ 已收到，正在處理。完成後會通知你；也可以隨時查看進度。','reply_markup':{'inline_keyboard':[[{'text':'查看進度','callback_data':'v8:status'}]]}})
+    else:
+        transport.telegram('sendMessage',{'chat_id':uid,'text':'目前工作較多，請稍後再試。'})
+    return True
+
 @app.post('/telegram/webhook')
 def telegram_webhook():
     secret=os.environ.get('BOT_WEBHOOK_SECRET','')
@@ -120,7 +244,14 @@ def telegram_webhook():
     transport=WebhookTransport()
     if callback:
         uid=callback.get('from',{}).get('id')
-        if not isinstance(uid,int) or not claim_update(data.get('update_id')):return '',200
+        chat=callback.get('message',{}).get('chat',{})
+        if not isinstance(uid,int) or chat.get('id')!=uid or chat.get('type')!='private' or not claim_update(data.get('update_id')):return '',200
+        schedule_callback_ack(callback.get('id'))
+        action=str(callback.get('data','')).split(':')[1:2]
+        action=action[0] if action else ''
+        if action=='status' or job_busy(uid):
+            transport.telegram('sendMessage',job_status(uid));return transport.response()
+        if action not in ('list','new','newkind','import','restore','tool','mosaic') and dispatch_slow(uid,callback,True,transport):return transport.response()
         with _user_locks[uid%len(_user_locks)]:
             try:
                 v8.callback(transport,callback)
@@ -140,6 +271,9 @@ def telegram_webhook():
             return jsonify(method='sendMessage',chat_id=chat['id'],text='請到本機器人的私人聊天視窗輸入 /start，使用拾柒表情工坊。')
         return '',200
     if chat['id']!=uid or not claim_update(data.get('update_id')):return '',200
+    if cmd=='/status' or job_busy(uid):
+        transport.telegram('sendMessage',job_status(uid));return transport.response()
+    if slow_message(msg) and dispatch_slow(uid,msg,False,transport):return transport.response()
     with _user_locks[uid%len(_user_locks)]:
         if cmd in ('/start','/help'):
             _chat_states.pop(uid,None)
@@ -156,7 +290,7 @@ def telegram_setup():
     if not hmac.compare_digest(request.headers.get('Authorization',''),'Bearer '+secret): return '',403
     try:
         telegram('setWebhook',{'url':STUDIO_URL+'telegram/webhook','secret_token':secret,'allowed_updates':['message','callback_query'],'max_connections':2})
-        telegram('setMyCommands',{'commands':[{'command':'start','description':'開始製作'},{'command':'templates','description':'精品模板'},{'command':'help','description':'使用教學'},{'command':'studio','description':'進階工坊'},{'command':'new','description':'新建表情包'},{'command':'append','description':'追加表情'},{'command':'packs','description':'查看表情包'},{'command':'copy','description':'複製表情包'},{'command':'delete','description':'刪除表情'},{'command':'download','description':'整包下載'},{'command':'emoji','description':'動態表情轉換'},{'command':'sticker','description':'一般貼圖轉換'},{'command':'ai','description':'AI 圖片去背'},{'command':'rename','description':'重新命名表情包'},{'command':'cancel','description':'取消目前操作'},{'command':'mosaic','description':'拼圖 Emoji'},{'command':'original','description':'下載表情原始檔'},{'command':'backup','description':'備份我的表情包清單'},{'command':'restore','description':'恢復表情包清單'},{'command':'undo','description':'恢復最近刪除'}]})
+        telegram('setMyCommands',{'commands':[{'command':'start','description':'開始製作'},{'command':'templates','description':'精品模板'},{'command':'help','description':'使用教學'},{'command':'status','description':'查看處理進度'},{'command':'studio','description':'進階工坊'},{'command':'new','description':'新建表情包'},{'command':'append','description':'追加表情'},{'command':'packs','description':'查看表情包'},{'command':'copy','description':'複製表情包'},{'command':'delete','description':'刪除表情'},{'command':'download','description':'整包下載'},{'command':'emoji','description':'動態表情轉換'},{'command':'sticker','description':'一般貼圖轉換'},{'command':'ai','description':'AI 圖片去背'},{'command':'rename','description':'重新命名表情包'},{'command':'cancel','description':'取消目前操作'},{'command':'mosaic','description':'拼圖 Emoji'},{'command':'original','description':'下載表情原始檔'},{'command':'backup','description':'備份我的表情包清單'},{'command':'restore','description':'恢復表情包清單'},{'command':'undo','description':'恢復最近刪除'}]})
         telegram('setChatMenuButton',{'menu_button':{'type':'web_app','text':'動態表情工坊','web_app':{'url':STUDIO_URL}}})
         return jsonify(ok=True)
     except Exception: return jsonify(error='Telegram setup failed'),502
@@ -168,7 +302,7 @@ def register_bot():
     for attempt in range(5):
         try:
             telegram('setWebhook',{'url':STUDIO_URL+'telegram/webhook','secret_token':os.environ['BOT_WEBHOOK_SECRET'],'allowed_updates':['message','callback_query'],'max_connections':2})
-            telegram('setMyCommands',{'commands':[{'command':'start','description':'開始製作'},{'command':'templates','description':'精品模板'},{'command':'help','description':'使用教學'},{'command':'studio','description':'進階工坊'},{'command':'new','description':'新建表情包'},{'command':'append','description':'追加表情'},{'command':'packs','description':'查看表情包'},{'command':'copy','description':'複製表情包'},{'command':'delete','description':'刪除表情'},{'command':'download','description':'整包下載'},{'command':'emoji','description':'動態表情轉換'},{'command':'sticker','description':'一般貼圖轉換'},{'command':'ai','description':'AI 圖片去背'},{'command':'rename','description':'重新命名表情包'},{'command':'cancel','description':'取消目前操作'},{'command':'mosaic','description':'拼圖 Emoji'},{'command':'original','description':'下載表情原始檔'},{'command':'backup','description':'備份我的表情包清單'},{'command':'restore','description':'恢復表情包清單'},{'command':'undo','description':'恢復最近刪除'}]})
+            telegram('setMyCommands',{'commands':[{'command':'start','description':'開始製作'},{'command':'templates','description':'精品模板'},{'command':'help','description':'使用教學'},{'command':'status','description':'查看處理進度'},{'command':'studio','description':'進階工坊'},{'command':'new','description':'新建表情包'},{'command':'append','description':'追加表情'},{'command':'packs','description':'查看表情包'},{'command':'copy','description':'複製表情包'},{'command':'delete','description':'刪除表情'},{'command':'download','description':'整包下載'},{'command':'emoji','description':'動態表情轉換'},{'command':'sticker','description':'一般貼圖轉換'},{'command':'ai','description':'AI 圖片去背'},{'command':'rename','description':'重新命名表情包'},{'command':'cancel','description':'取消目前操作'},{'command':'mosaic','description':'拼圖 Emoji'},{'command':'original','description':'下載表情原始檔'},{'command':'backup','description':'備份我的表情包清單'},{'command':'restore','description':'恢復表情包清單'},{'command':'undo','description':'恢復最近刪除'}]})
             telegram('setChatMenuButton',{'menu_button':{'type':'web_app','text':'動態表情工坊','web_app':{'url':STUDIO_URL}}})
             print('Telegram bot registration successful',flush=True)
             try:
@@ -202,8 +336,9 @@ def upload_sticker(uid,blob,kind='video'):
         chunks.append(('--'+boundary+'\r\nContent-Disposition: form-data; name="'+k+'"\r\n\r\n'+v+'\r\n').encode())
     chunks.append(('--'+boundary+'\r\nContent-Disposition: form-data; name="sticker"; filename="emoji.'+ext+'"\r\nContent-Type: '+mime+'\r\n\r\n').encode()+blob+b'\r\n')
     chunks.append(('--'+boundary+'--\r\n').encode())
-    req=urllib.request.Request('https://api.telegram.org/bot'+os.environ['BOT_TOKEN']+'/uploadStickerFile',data=b''.join(chunks),headers={'Content-Type':'multipart/form-data; boundary='+boundary})
-    with urllib.request.urlopen(req,timeout=20) as res: return json.load(res)['result']['file_id']
+    data=telegram_http('uploadStickerFile','uploadStickerFile',b''.join(chunks),{'Content-Type':'multipart/form-data; boundary='+boundary},timeout=20)
+    return json.loads(data)['result']['file_id']
+
 def upload_emoji(uid,blob):return upload_sticker(uid,blob,'video')
 
 @app.post('/api/emoji-pack')
@@ -509,26 +644,15 @@ def native_message(msg,transport=None):
 
 def native_file(fid):
     path=telegram('getFile',{'file_id':fid})['result']['file_path']
-    with urllib.request.urlopen('https://api.telegram.org/file/bot'+os.environ['BOT_TOKEN']+'/'+path,timeout=15) as res:
-        blob=res.read(16*1024*1024+1)
-    if len(blob)>16*1024*1024: raise ValueError('File too large')
-    return blob
+    if not isinstance(path,str) or path.startswith('/') or '..' in path.split('/'):raise MediaError('無效的 Telegram 檔案路徑')
+    return telegram_http('downloadFile',path,timeout=20,limit=MAX_INPUT,file=True)
 
 def native_document(chat,blob,filename,mime):
     boundary=secrets.token_hex(24)
     body=('--'+boundary+'\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n'+str(chat)+'\r\n--'+boundary+'\r\nContent-Disposition: form-data; name="document"; filename="'+filename+'"\r\nContent-Type: '+mime+'\r\n\r\n').encode()+blob+('\r\n--'+boundary+'--\r\n').encode()
-    req=urllib.request.Request('https://api.telegram.org/bot'+os.environ['BOT_TOKEN']+'/sendDocument',data=body,headers={'Content-Type':'multipart/form-data; boundary='+boundary})
-    try:
-        with urllib.request.urlopen(req,timeout=20) as res:
-            result=json.load(res)
-            if not result.get('ok'): raise RuntimeError('Telegram rejected document')
-            print('Telegram sendDocument accepted',flush=True)
-            return result
-    except urllib.error.HTTPError as e:
-        print('Telegram sendDocument failed HTTP '+str(e.code),flush=True)
-        raise RuntimeError('Telegram rejected document') from None
-    except Exception as e:
-        print('Telegram sendDocument failed '+type(e).__name__,flush=True)
-        raise RuntimeError('Telegram document delivery failed') from None
+    result=json.loads(telegram_http('sendDocument','sendDocument',body,{'Content-Type':'multipart/form-data; boundary='+boundary},timeout=25))
+    if not result.get('ok'):raise MediaError('Telegram 無法傳送檔案')
+    print('Telegram sendDocument accepted',flush=True)
+    return result
 
 threading.Thread(target=register_bot,daemon=True).start()

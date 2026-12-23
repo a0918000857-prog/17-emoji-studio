@@ -5,6 +5,8 @@ import os
 import pathlib
 import subprocess
 import tempfile
+import sys
+from bounded_http import fetch as bounded_fetch
 
 from PIL import Image, ImageOps, ImageChops, UnidentifiedImageError
 import imageio_ffmpeg
@@ -12,7 +14,7 @@ import imageio_ffmpeg
 MAX_INPUT = 16 * 1024 * 1024
 MAX_VIDEO = 256 * 1024
 MAX_IMAGE = 512 * 1024
-Image.MAX_IMAGE_PIXELS = 24_000_000
+Image.MAX_IMAGE_PIXELS = 12_000_000
 
 
 class MediaError(ValueError):
@@ -168,7 +170,7 @@ _AI_SESSION=None
 MODEL_URL='https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx'
 MODEL_SHA='309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8'
 
-def ai_remove_background(blob):
+def _ai_remove_background_local(blob):
     global _AI_SESSION
     import numpy as np
     import onnxruntime as ort
@@ -180,7 +182,7 @@ def ai_remove_background(blob):
             p=pathlib.Path(os.environ.get('EMOJI_MODEL_PATH',str(pathlib.Path(tempfile.gettempdir())/'u2netp.onnx')))
             try:
                 if not p.exists() or hashlib.sha256(p.read_bytes()).hexdigest()!=MODEL_SHA:
-                    with urllib.request.urlopen(MODEL_URL,timeout=30) as r: model=r.read(5*1024*1024)
+                    model=bounded_fetch(MODEL_URL,timeout=25,limit=5*1024*1024)
                     if hashlib.sha256(model).hexdigest()!=MODEL_SHA: raise ValueError('Invalid model')
                     p.write_bytes(model)
                 options=ort.SessionOptions(); options.intra_op_num_threads=1;options.inter_op_num_threads=1
@@ -196,8 +198,24 @@ def ai_remove_background(blob):
         im.putalpha(ImageChops.multiply(im.getchannel('A'),alpha))
         return im
 
+def ai_remove_background(blob):
+    # Keep ONNX inference and its memory outside the long-lived web worker.
+    # The subprocess exits after one image and yields CPU priority to health checks.
+    with tempfile.TemporaryDirectory() as d:
+        p=pathlib.Path(d);(p/'in').write_bytes(blob)
+        try:
+            subprocess.run([sys.executable,str(pathlib.Path(__file__).resolve()),'--ai-worker',str(p/'in'),str(p/'out.png')],check=True,timeout=70,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            return load_image((p/'out.png').read_bytes())
+        except (OSError,subprocess.SubprocessError) as e:
+            raise MediaError('AI 去背暫時無法完成，請稍後重試或使用純色去背') from None
+
 # Limit concurrent CPU/memory work in the free single-instance runtime.
 _CONVERT_LOCK=threading.Lock()
 def convert_media(blob,kind='emoji',background=False):
     with _CONVERT_LOCK:
         return _convert_media(blob,kind,background)
+
+if __name__=='__main__' and len(sys.argv)==4 and sys.argv[1]=='--ai-worker':
+    try:os.nice(5)
+    except (AttributeError,OSError):pass
+    _ai_remove_background_local(pathlib.Path(sys.argv[2]).read_bytes()).save(sys.argv[3],'PNG')

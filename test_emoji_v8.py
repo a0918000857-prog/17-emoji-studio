@@ -1,5 +1,5 @@
 """V8 tests: real image encoding, simulated Telegram Bot API and signed API boundary."""
-import io,json,os,tempfile,unittest
+import io,json,os,tempfile,unittest,threading,time
 from unittest.mock import patch
 from PIL import Image
 import emoji_server as s
@@ -9,6 +9,8 @@ from test_emoji_studio import image_blob
 
 class V8(unittest.TestCase):
     def setUp(self):
+        self.old_sync=s.app.config.get('TEST_SYNC_JOBS');s.app.config['TEST_SYNC_JOBS']=True
+        self.addCleanup(lambda:s.app.config.update(TEST_SYNC_JOBS=self.old_sync))
         self.temp=tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.registry=Registry(os.path.join(self.temp.name,'v8.sqlite'))
         self.packdb={};self.sent=[];self.calls=[];self.uploads=[];self.documents=[];self.counter=0
@@ -106,6 +108,26 @@ class V8(unittest.TestCase):
             self.tap('v8:tool:'+kind);self.photo();self.assertEqual(self.documents[-1][1],blob)
         buf=io.BytesIO();im=Image.new('RGB',(10,10),'red');im.save(buf,'GIF',save_all=True,append_images=[Image.new('RGB',(10,10),'blue')],duration=100,loop=0)
         with self.assertRaises(v.MediaError):v.convert_media(buf.getvalue(),'whatsapp')
+    def test_async_job_receipt_and_status_while_blocked(self):
+        with s._JOBS_LOCK:s._JOBS.clear()
+        s.app.config['TEST_SYNC_JOBS']=False
+        started=threading.Event();release=threading.Event()
+        def wait_file(fid):
+            started.set()
+            if not release.wait(8):raise RuntimeError('test timeout')
+            return self.files[fid]
+        with patch.object(s,'native_file',side_effect=wait_file):
+            a=time.monotonic();self.photo();self.assertLess(time.monotonic()-a,1)
+            self.assertIn('已收到',self.sent[-1]['text']);self.assertTrue(started.wait(2))
+            self.post(text='/status');self.assertIn('正在處理',self.sent[-1]['text'])
+            a=time.monotonic();self.post(text='/start');self.assertLess(time.monotonic()-a,1)
+            self.assertEqual(self.client.get('/healthz').status_code,200)
+            self.photo();self.assertIn('正在處理',self.sent[-1]['text'])
+            release.set();s._JOB_QUEUE.join()
+            self.post(text='/status');self.assertIn('已建立',self.sent[-1]['text'])
+            self.assertEqual(len(self.packdb),1)
+        with s._JOBS_LOCK:s._JOBS.clear()
+
     def test_miniapp_registry(self):
         self.photo();n=self.active()['name']
         self.assertEqual(self.client.post('/api/v8/packs',json={}).status_code,401)

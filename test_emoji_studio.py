@@ -17,6 +17,8 @@ def image_blob():
 
 class TestStudio(unittest.TestCase):
     def setUp(self):
+        self.old_sync=s.app.config.get('TEST_SYNC_JOBS');s.app.config['TEST_SYNC_JOBS']=True
+        self.addCleanup(lambda:s.app.config.update(TEST_SYNC_JOBS=self.old_sync))
         self.blob=image_blob(); self.client=s.app.test_client()
         s._chat_states.clear();s._seen.clear();v8.SESSION.clear();v8.PENDING.clear()
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
@@ -62,7 +64,7 @@ class TestStudio(unittest.TestCase):
             r=self.client.post('/telegram/webhook',json=data,headers=headers)
             self.assertEqual(r.status_code,200)
             self.assertEqual(r.json['method'],'sendMessage')
-            self.assertIn('V8.0.1',r.json['text'])
+            self.assertIn('V8.0.2',r.json['text'])
             self.assertIn('keyboard',r.json['reply_markup'])
             duplicate=self.client.post('/telegram/webhook',json=data,headers=headers)
             self.assertEqual(duplicate.data,b'')
