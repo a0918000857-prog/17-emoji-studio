@@ -172,3 +172,45 @@ def pack_manage():
         pack=telegram('getStickerSet',{'name':name})['result']
         return jsonify(name=name,title=pack['title'],owned=owned,stickers=[{'file_id':x['file_id'],'emoji':x.get('emoji','✨')} for x in pack['stickers']])
     except Exception: return jsonify(error='無法讀取或修改表情包'),422
+
+@app.post('/api/pack-append')
+def pack_append():
+    try: uid=verified_user(request.form.get('initData',''))
+    except Exception: return jsonify(error='請從 Telegram 重新開啟'),401
+    name=request.form.get('name','').strip().rstrip('/').split('/')[-1]
+    f=request.files.get('sticker')
+    if not f: return jsonify(error='請選擇 WEBM 表情'),400
+    blob=f.read(262145)
+    if len(blob)>262144 or not blob.startswith(bytes.fromhex('1a45dfa3')): return jsonify(error='需要 256KB 以內的 WEBM'),400
+    try:
+        username=telegram('getMe',{})['result']['username']
+        if not name.startswith('e17_'+str(uid)+'_') or not name.endswith('_by_'+username): return jsonify(error='只能追加至本人新版表情包'),403
+        pack=telegram('getStickerSet',{'name':name})['result']
+        if pack.get('sticker_type')!='custom_emoji': return jsonify(error='需要自訂表情包'),400
+        result=telegram('addStickerToSet',{'user_id':uid,'name':name,'sticker':{'sticker':upload_emoji(uid,blob),'format':'video','emoji_list':['✨']}})
+        if not result.get('ok'): raise ValueError()
+        return jsonify(ok=True)
+    except Exception: return jsonify(error='Telegram 未能追加表情'),422
+@app.post('/api/pack-download')
+def pack_download():
+    data=request.get_json(silent=True) or {}
+    try: uid=verified_user(data.get('initData',''))
+    except Exception: return jsonify(error='請從 Telegram 重新開啟'),401
+    name=str(data.get('name','')).strip().rstrip('/').split('/')[-1]
+    try:
+        username=telegram('getMe',{})['result']['username']
+        if not name.startswith('e17_'+str(uid)+'_') or not name.endswith('_by_'+username): return jsonify(error='僅支援下載本人新版表情包'),403
+        pack=telegram('getStickerSet',{'name':name})['result']
+        if len(pack['stickers'])>40: return jsonify(error='目前最多下載40款'),400
+        out=io.BytesIO()
+        with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
+            for i,st in enumerate(pack['stickers']):
+                path=telegram('getFile',{'file_id':st['file_id']})['result']['file_path']
+                with urllib.request.urlopen('https://api.telegram.org/file/bot'+os.environ['BOT_TOKEN']+'/'+path,timeout=8) as res:
+                    blob=res.read(524289)
+                if len(blob)>524288: raise ValueError()
+                ext='webm' if st.get('is_video') else 'tgs' if st.get('is_animated') else 'webp'
+                z.writestr(str(i+1).zfill(3)+'.'+ext,blob)
+        out.seek(0)
+        return send_file(out,mimetype='application/zip',as_attachment=True,download_name='17-pack.zip')
+    except Exception: return jsonify(error='整包下載失敗'),422
