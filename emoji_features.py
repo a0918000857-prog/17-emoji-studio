@@ -78,9 +78,33 @@ def remove_background(blob):
     return im
 
 
+STATIC_PRESETS = {
+    'whatsapp':(512,'WEBP',100000),
+    'signal':(512,'WEBP',300000),
+    'discord_sticker':(320,'PNG',512000),
+    'discord_emoji':(128,'PNG',255000),
+}
+
+def _static_preset(blob,kind):
+    try:
+        with Image.open(io.BytesIO(blob)) as src:
+            if getattr(src,'n_frames',1)>1:raise MediaError('此平台預設目前只支援靜態圖片')
+    except OSError as e:raise MediaError('此平台預設目前只支援靜態圖片') from e
+    size,fmt,limit=STATIC_PRESETS[kind]
+    im=fit_square(load_image(blob),size)
+    if fmt=='WEBP':
+        for quality in (92,82,72,62,50,40,30,20,10):
+            out=io.BytesIO();im.save(out,'WEBP',quality=quality,method=4)
+            if out.tell()<=limit:return out.getvalue(),'17-'+kind+'.webp','image/webp'
+    else:
+        for candidate in (im,im.quantize(colors=256,method=Image.Quantize.FASTOCTREE),im.quantize(colors=128,method=Image.Quantize.FASTOCTREE)):
+            out=io.BytesIO();candidate.save(out,'PNG',optimize=True)
+            if out.tell()<=limit:return out.getvalue(),'17-'+kind+'.png','image/png'
+    raise MediaError('檔案仍超出平台限制，請減少圖片細節')
+
 def _convert_media(blob, kind='emoji', background=False):
     if not blob or len(blob)>MAX_INPUT: raise MediaError('檔案不可超過 16 MB')
-    if kind not in ('emoji','sticker','png','webp','gif','video_sticker'):
+    if kind not in ('emoji','sticker','png','webp','gif','video_sticker') and kind not in STATIC_PRESETS:
         raise MediaError('不支援的輸出格式')
     if background:
         try:
@@ -89,6 +113,7 @@ def _convert_media(blob, kind='emoji', background=False):
         except OSError as e: raise MediaError('去背僅支援圖片') from e
         im=ai_remove_background(blob) if background=='ai' else remove_background(blob)
         buf=io.BytesIO(); im.save(buf,'PNG'); blob=buf.getvalue()
+    if kind in STATIC_PRESETS:return _static_preset(blob,kind)
     if kind in ('sticker','png','webp'):
         im=load_image(blob)
         if kind=='sticker':

@@ -1,11 +1,16 @@
-# 拾柒表情工坊 V7.0
+# 拾柒表情工坊 V8.0
 
-既有三個 Mini App 工作空間：動態表情製作、快速格式轉換、表情包管理。Telegram 私人聊天另外提供原生選單，可直接傳送素材、建立／追加表情包、讀取自己的近期包、複製、重新命名、刪除指定表情、下載 ZIP。
+## Telegram 原生使用
+/start 後只需四個入口：製作表情、我的表情包、轉換與去背、進階動畫工坊。私人聊天直接傳圖片、影片或 GIF，首次自動建立自訂 Emoji 包，後續素材加入目前的包。用「我的表情包」切換目標，或選「建立新包」建立一般貼圖、自訂 Emoji、靜態適應色彩 Emoji。舊 V7 指令和 Mini App 三個獨立工作空間仍保留。
 
-- 圖片、GIF、影片：動態表情 WEBM（100×100），動態貼圖 WEBM（512×512）；靜態圖片：WEBP、PNG、一般貼圖；GIF 輸出。
-- AI 圖片去背使用 U2-Netp 小型 ONNX 模型，在伺服器本機 CPU 執行；沒有付費模型 API。初次載入需下載並驗證固定模型雜湊。另提供純色去背模式。
-- Telegram API 的表情包修改僅限本人透過此機器人建立的包。既有包不刪除；整包下載、複製每次最多 40 款。
-- 原生訊息於 webhook HTTP 請求內直接處理，不再以背景佇列提前回應；暫存選單狀態、去重與近期包只存在服務執行期間；重啟後可貼上原表情包連結恢復操作。Mini App 將載入／建立的本人表情包儲存於 Telegram CloudStorage（支援時）及同帳號本機儲存。Telegram 沒有可列舉使用者全部表情包的 Bot API。
-- AI 去背目前僅處理靜態圖片；TGS 可在表情包複製／下載時保留原格式，不支援 TGS 轉碼。
-- 測試：`python -m unittest -v test_emoji_studio.py`。包含本機真實編碼與 AI 推論、舊版匯出回歸，以及模擬 Telegram API 流程，不等同實機發布驗收。
-- 環境變數：`BOT_TOKEN`、`BOT_WEBHOOK_SECRET`。請只透過 Render 秘密變數配置，不進入版本控制。
+- 圖片產生 WEBP 靜態表情（100×100）或一般貼圖（512×512）；影片／GIF 產生 VP9 WEBM。傳送時附代表 Emoji；圖片說明以 ! 開頭可要求 AI 去背。AI 僅支援靜態圖，使用本機 CPU U2-Netp ONNX，不提交圖片給外部 AI API。
+- 移動、修改代表 Emoji、重新命名、隱藏／恢復清單、刪除單款與最多一筆撤銷（不能刪除最後一款）；整包 ZIP 及複製每次最多 40 款。外部包僅在確認擁有素材使用權後複製，不變更原包；TGS 原始檔保留，尚無 TGS 轉碼。拼圖 2×2 或 3×3 等最多 9 塊。
+- WhatsApp、Signal、Discord 靜態格式匯出是自動尺寸和容量調整，不代表自動發布到其他平台；動態跨平台匯出尚未支援。
+- 原生及 Mini App 共用私人 SQLite 索引；Mini App 用簽章 Telegram initData 驗證身份。既有 Telegram 包仍保留，可貼連結匯入；既有 CloudStorage 清單仍保留。索引預設為 Render 臨時磁碟，重啟或部署可能清空；請在「我的表情包」下載 JSON 清單，重啟後傳回恢復。可設定 EMOJI_DB_PATH 指向持久磁碟，但本次未加購資源。公開目錄及跨帳號協作尚未實作。
+- Webhook 在請求內直接處理；不得改回未經驗證的背景佇列。新舊指令、按鈕、媒體處理使用相同 webhook。
+
+## 測試
+`python -m unittest -v test_emoji_studio.py test_emoji_v8.py`：實際本機編碼、AI 推論以及模擬 Telegram API、狀態流轉、權限隔離、Mini App 驗證、跨平台檔案輸出。模擬不等同手機實機驗收。
+
+## 部署
+既有 Render Gunicorn 服務；環境變數 BOT_TOKEN、BOT_WEBHOOK_SECRET，請透過秘密變數配置，不進入版本控制。Telegram webhook 接收 message 與 callback_query。無新增付費服務。

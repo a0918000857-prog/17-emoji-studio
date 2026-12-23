@@ -2,6 +2,9 @@
 import io
 import os
 import unittest
+import tempfile
+import emoji_v8 as v8
+from emoji_registry import Registry
 from unittest.mock import patch
 from PIL import Image,ImageDraw
 import emoji_server as s
@@ -15,10 +18,13 @@ def image_blob():
 class TestStudio(unittest.TestCase):
     def setUp(self):
         self.blob=image_blob(); self.client=s.app.test_client()
-        s._chat_states.clear()
+        s._chat_states.clear();s._seen.clear();v8.SESSION.clear();v8.PENDING.clear()
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        registry=patch.object(v8,'REGISTRY',Registry(os.path.join(self.tmp.name,'test.sqlite3')))
+        registry.start();self.addCleanup(registry.stop)
     def test_health_home(self):
         self.assertEqual(self.client.get('/healthz').data,b'ok')
-        with self.client.get('/') as response: self.assertIn(b'V7.0',response.data)
+        with self.client.get('/') as response: self.assertIn(b'V8.0',response.data)
     def test_converts(self):
         for k,magic,mime in [('emoji',b'\x1a\x45\xdf\xa3','video/webm'),('sticker',b'RIFF','image/webp'),('png',b'\x89PNG','image/png'),('gif',b'GIF','image/gif'),('webp',b'RIFF','image/webp'),('video_sticker',b'\x1a\x45\xdf\xa3','video/webm')]:
             x,n,m=convert_media(self.blob,k)
@@ -132,7 +138,7 @@ class TestStudio(unittest.TestCase):
     def test_native_media(self):
         msg={'from':{'id':123},'chat':{'type':'private','id':123},'photo':[{'file_id':'photo'}]}
         with patch.object(s,'telegram',return_value={'ok':True}),patch.object(s,'native_file',return_value=self.blob),patch.object(s,'native_document') as doc:
-            s.native_message(msg)
+            s.legacy_native_message(msg)
             self.assertEqual(doc.call_args.args[3],'video/webm')
 
 if __name__=='__main__':unittest.main()
