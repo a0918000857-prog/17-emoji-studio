@@ -115,14 +115,14 @@ def create_emoji_pack():
     if any(not b.startswith(b'\x1a\x45\xdf\xa3') or len(b)>262144 for b in blobs): return jsonify(error='表情檔案格式或大小不符'),400
     try:
         username=telegram('getMe',{})['result']['username']
-        name='e17_'+secrets.token_hex(8)+'_by_'+username
+        name='e17_'+str(uid)+'_'+secrets.token_hex(6)+'_by_'+username
         stickers=[{'sticker':upload_emoji(uid,b),'format':'video','emoji_list':['✨']} for b in blobs]
         result=telegram('createNewStickerSet',{'user_id':uid,'name':name,'title':title,'stickers':stickers,'sticker_type':'custom_emoji'})
         if not result.get('ok'): raise ValueError('Telegram rejected pack')
         url='https://t.me/addemoji/'+name
         try: telegram('sendMessage',{'chat_id':uid,'text':'你的專屬表情包已建立！點擊下方連結加入使用。','reply_markup':{'inline_keyboard':[[{'text':'加入我的表情包','url':url}]]}})
         except Exception: pass
-        return jsonify(url=url)
+        return jsonify(url=url,name=name,title=title)
     except Exception: return jsonify(error='Telegram 未能建立表情包，請稍後再試或下載檔案手動上傳。'),502
 
 @app.post('/api/quick-convert')
@@ -145,3 +145,30 @@ def quick_convert():
             if out.stat().st_size>262144: return jsonify(error='影片過大，請縮短影片'),422
             return send_file(io.BytesIO(out.read_bytes()),mimetype='video/webm',as_attachment=True,download_name='17-emoji.webm')
     except Exception: return jsonify(error='無法轉換此檔案'),422
+
+# Manage only packs created by this bot for the authenticated owner.
+# Owner ID is embedded in new pack names; legacy packs remain read-only.
+@app.post('/api/pack-manage')
+def pack_manage():
+    data=request.get_json(silent=True) or {}
+    try: uid=verified_user(data.get('initData',''))
+    except Exception: return jsonify(error='請從 Telegram 重新開啟'),401
+    name=str(data.get('name','')).strip().split('/')[-1]
+    try:
+        username=telegram('getMe',{})['result']['username']
+        owned=name.startswith('e17_'+str(uid)+'_') and name.endswith('_by_'+username)
+        action=data.get('action','view')
+        if action!='view' and not owned: return jsonify(error='只能修改自己在新版工坊建立的表情包'),403
+        if action=='rename':
+            title=str(data.get('title','')).strip()[:64]
+            if not title: return jsonify(error='請輸入名稱'),400
+            telegram('setStickerSetTitle',{'name':name,'title':title})
+        elif action=='delete':
+            pack=telegram('getStickerSet',{'name':name})['result']
+            fid=data.get('file_id')
+            if len(pack['stickers'])<=1 or not any(x['file_id']==fid for x in pack['stickers']): return jsonify(error='至少保留一款表情'),400
+            telegram('deleteStickerFromSet',{'sticker':fid})
+        elif action!='view': return jsonify(error='不支援的操作'),400
+        pack=telegram('getStickerSet',{'name':name})['result']
+        return jsonify(name=name,title=pack['title'],owned=owned,stickers=[{'file_id':x['file_id'],'emoji':x.get('emoji','✨')} for x in pack['stickers']])
+    except Exception: return jsonify(error='無法讀取或修改表情包'),422
