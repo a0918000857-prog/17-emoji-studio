@@ -1,9 +1,10 @@
-import io, os, subprocess, tempfile, zipfile, pathlib, json
+import io, os, subprocess, tempfile, zipfile, pathlib, json, re, queue
+from emoji_features import convert_media, MediaError, MAX_INPUT
 from flask import Flask, request, send_file, jsonify
 from PIL import Image
 import imageio_ffmpeg
 app=Flask(__name__)
-app.config['MAX_CONTENT_LENGTH']=16*1024*1024
+app.config['MAX_CONTENT_LENGTH']=17*1024*1024
 @app.get('/')
 def home():
     return send_file(pathlib.Path(__file__).with_name('server-index.html'))
@@ -38,31 +39,48 @@ def telegram(method, data):
     token=os.environ.get('BOT_TOKEN','')
     req=urllib.request.Request('https://api.telegram.org/bot'+token+'/'+method,data=json.dumps(data).encode(),headers={'Content-Type':'application/json'})
     with urllib.request.urlopen(req,timeout=12) as res:
-        return json.load(res)
+        result=json.load(res)
+        if not result.get('ok'): raise RuntimeError('Telegram rejected request')
+        return result
+# Process slow conversions away from the HTTP worker. Bounded and deduplicated
+# within the running instance; no extra Render services or persistent database.
+_jobs=queue.Queue(maxsize=12)
+_seen={}
+_job_lock=__import__('threading').Lock()
+
+def process_message(msg):
+    chat=msg.get('chat',{})
+    try:
+        native_message(msg)
+    except Exception as e:
+        try:
+            telegram('sendMessage',{'chat_id':chat['id'],'text':str(e) if isinstance(e,MediaError) else '處理失敗，請確認格式、權限或稍後重試。'})
+        except Exception: pass
+
+def job_worker():
+    while True:
+        msg=_jobs.get()
+        try: process_message(msg)
+        finally: _jobs.task_done()
+
 @app.post('/telegram/webhook')
 def telegram_webhook():
     secret=os.environ.get('BOT_WEBHOOK_SECRET','')
     if not secret or not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''),secret):
         return '',403
-    msg=(request.get_json(silent=True) or {}).get('message',{})
-    chat=msg.get('chat',{})
-    if chat.get('type')!='private': return '',200
-    cmd=msg.get('text','').split(' ')[0].split('@')[0]
-    try:
-        native_message(msg)
-    except Exception:
-        try: telegram('sendMessage',{'chat_id':chat['id'],'text':'處理失敗，請確認格式、權限或稍後重試。'})
-        except Exception: pass
+    data=request.get_json(silent=True) or {}
+    msg=data.get('message',{})
+    if msg.get('chat',{}).get('type')!='private' or not msg.get('from'): return '',200
+    update_id=data.get('update_id')
+    with _job_lock:
+        if update_id is not None and update_id in _seen: return '',200
+        try: _jobs.put_nowait(msg)
+        except queue.Full: return '',503
+        if update_id is not None:
+            if len(_seen)>=2000: _seen.pop(next(iter(_seen)))
+            _seen[update_id]=True
     return '',200
-    # Legacy response retained below for reference.
-    body='拾柒動態表情工坊｜17 EMOJI STUDIO\n\n打造你的專屬動態表情。\n精品模板・自訂文字・透明背景\n\n點擊下方按鈕開始製作。'
-    if cmd=='/help': body='使用教學\n1. 開啟工坊\n2. 選擇模板及輸入文字\n3. 調整配色與動畫\n4. 匯出 WEBM 並使用 @Stickers 上傳自訂表情。'
-    if cmd=='/templates': body='開啟工坊後，點選模板庫即可瀏覽精品模板。'
-    try:
-        telegram('sendMessage',{'chat_id':chat['id'],'text':body,'reply_markup':{'inline_keyboard':[[{'text':'立即開始製作','web_app':{'url':STUDIO_URL}}]]}})
-    except Exception:
-        return '',502
-    return '',200
+
 @app.get('/telegram/setup')
 def telegram_setup():
     secret=os.environ.get('BOT_WEBHOOK_SECRET','')
@@ -70,7 +88,7 @@ def telegram_setup():
     if not hmac.compare_digest(request.headers.get('Authorization',''),'Bearer '+secret): return '',403
     try:
         telegram('setWebhook',{'url':STUDIO_URL+'telegram/webhook','secret_token':secret,'allowed_updates':['message']})
-        telegram('setMyCommands',{'commands':[{'command':'start','description':'開始製作'},{'command':'templates','description':'精品模板'},{'command':'help','description':'使用教學'},{'command':'studio','description':'進階工坊'},{'command':'new','description':'新建表情包'},{'command':'append','description':'追加表情'},{'command':'packs','description':'查看表情包'},{'command':'copy','description':'複製表情包'},{'command':'delete','description':'刪除表情'},{'command':'download','description':'整包下載'}]})
+        telegram('setMyCommands',{'commands':[{'command':'start','description':'開始製作'},{'command':'templates','description':'精品模板'},{'command':'help','description':'使用教學'},{'command':'studio','description':'進階工坊'},{'command':'new','description':'新建表情包'},{'command':'append','description':'追加表情'},{'command':'packs','description':'查看表情包'},{'command':'copy','description':'複製表情包'},{'command':'delete','description':'刪除表情'},{'command':'download','description':'整包下載'},{'command':'emoji','description':'動態表情轉換'},{'command':'sticker','description':'一般貼圖轉換'},{'command':'ai','description':'AI 圖片去背'},{'command':'rename','description':'重新命名表情包'},{'command':'cancel','description':'取消目前操作'}]})
         telegram('setChatMenuButton',{'menu_button':{'type':'web_app','text':'動態表情工坊','web_app':{'url':STUDIO_URL}}})
         return jsonify(ok=True)
     except Exception: return jsonify(error='Telegram setup failed'),502
@@ -82,14 +100,14 @@ def register_bot():
     for attempt in range(5):
         try:
             telegram('setWebhook',{'url':STUDIO_URL+'telegram/webhook','secret_token':os.environ['BOT_WEBHOOK_SECRET'],'allowed_updates':['message']})
-            telegram('setMyCommands',{'commands':[{'command':'start','description':'開始製作'},{'command':'templates','description':'精品模板'},{'command':'help','description':'使用教學'},{'command':'studio','description':'進階工坊'},{'command':'new','description':'新建表情包'},{'command':'append','description':'追加表情'},{'command':'packs','description':'查看表情包'},{'command':'copy','description':'複製表情包'},{'command':'delete','description':'刪除表情'},{'command':'download','description':'整包下載'}]})
+            telegram('setMyCommands',{'commands':[{'command':'start','description':'開始製作'},{'command':'templates','description':'精品模板'},{'command':'help','description':'使用教學'},{'command':'studio','description':'進階工坊'},{'command':'new','description':'新建表情包'},{'command':'append','description':'追加表情'},{'command':'packs','description':'查看表情包'},{'command':'copy','description':'複製表情包'},{'command':'delete','description':'刪除表情'},{'command':'download','description':'整包下載'},{'command':'emoji','description':'動態表情轉換'},{'command':'sticker','description':'一般貼圖轉換'},{'command':'ai','description':'AI 圖片去背'},{'command':'rename','description':'重新命名表情包'},{'command':'cancel','description':'取消目前操作'}]})
             telegram('setChatMenuButton',{'menu_button':{'type':'web_app','text':'動態表情工坊','web_app':{'url':STUDIO_URL}}})
             print('Telegram bot registration successful',flush=True)
             return
         except Exception:
             print('Telegram registration retry',flush=True)
             time.sleep(5)
-threading.Thread(target=register_bot,daemon=True).start()
+
 
 import hashlib, secrets, urllib.parse
 def verified_user(raw):
@@ -121,7 +139,7 @@ def create_emoji_pack():
     if any(not b.startswith(b'\x1a\x45\xdf\xa3') or len(b)>262144 for b in blobs): return jsonify(error='表情檔案格式或大小不符'),400
     try:
         username=telegram('getMe',{})['result']['username']
-        name='e17_'+str(uid)+'_'+secrets.token_hex(6)+'_by_'+username
+        name=new_pack_name(uid,username)
         stickers=[{'sticker':upload_emoji(uid,b),'format':'video','emoji_list':['✨']} for b in blobs]
         result=telegram('createNewStickerSet',{'user_id':uid,'name':name,'title':title,'stickers':stickers,'sticker_type':'custom_emoji'})
         if not result.get('ok'): raise ValueError('Telegram rejected pack')
@@ -136,20 +154,9 @@ def quick_convert():
     f=request.files.get('media')
     if not f: return jsonify(error='請選擇檔案'),400
     try:
-        with tempfile.TemporaryDirectory() as d:
-            p=pathlib.Path(d); src=p/'input'; f.save(src)
-            kind=request.form.get('kind','emoji')
-            if kind=='sticker':
-                im=Image.open(src).convert('RGBA')
-                im.thumbnail((512,512),Image.Resampling.LANCZOS)
-                if max(im.size)<512:
-                    scale=512/max(im.size); im=im.resize(tuple(round(v*scale) for v in im.size),Image.Resampling.LANCZOS)
-                out=io.BytesIO(); im.save(out,format='WEBP',quality=85); out.seek(0)
-                return send_file(out,mimetype='image/webp',as_attachment=True,download_name='17-sticker.webp')
-            out=p/'emoji.webm'
-            subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(),'-y','-loglevel','error','-i',str(src),'-t','3','-vf','fps=30,scale=100:100:force_original_aspect_ratio=decrease,format=rgba,pad=100:100:(ow-iw)/2:(oh-ih)/2:color=black@0','-an','-c:v','libvpx-vp9','-pix_fmt','yuva420p','-auto-alt-ref','0','-b:v','0','-crf','40','-threads','2',str(out)],check=True,timeout=30)
-            if out.stat().st_size>262144: return jsonify(error='影片過大，請縮短影片'),422
-            return send_file(io.BytesIO(out.read_bytes()),mimetype='video/webm',as_attachment=True,download_name='17-emoji.webm')
+        blob,name,mime=convert_media(f.read(MAX_INPUT+1),request.form.get('kind','emoji'),request.form.get('background',''))
+        return send_file(io.BytesIO(blob),mimetype=mime,as_attachment=True,download_name=name)
+    except MediaError as e: return jsonify(error=str(e)),422
     except Exception: return jsonify(error='無法轉換此檔案'),422
 
 # Manage only packs created by this bot for the authenticated owner.
@@ -159,8 +166,8 @@ def pack_manage():
     data=request.get_json(silent=True) or {}
     try: uid=verified_user(data.get('initData',''))
     except Exception: return jsonify(error='請從 Telegram 重新開啟'),401
-    name=str(data.get('name','')).strip().split('/')[-1]
     try:
+        name=pack_name(str(data.get('name','')))
         username=telegram('getMe',{})['result']['username']
         owned=name.startswith('e17_'+str(uid)+'_') and name.endswith('_by_'+username)
         action=data.get('action','view')
@@ -174,6 +181,10 @@ def pack_manage():
             fid=data.get('file_id')
             if len(pack['stickers'])<=1 or not any(x['file_id']==fid for x in pack['stickers']): return jsonify(error='至少保留一款表情'),400
             telegram('deleteStickerFromSet',{'sticker':fid})
+        elif action=='copy':
+            source=telegram('getStickerSet',{'name':name})['result']
+            new=copy_pack(uid,source,username)
+            return jsonify(name=new,title=source['title']+' 副本',url='https://t.me/addemoji/'+new)
         elif action!='view': return jsonify(error='不支援的操作'),400
         pack=telegram('getStickerSet',{'name':name})['result']
         return jsonify(name=name,title=pack['title'],owned=owned,stickers=[{'file_id':x['file_id'],'emoji':x.get('emoji','✨')} for x in pack['stickers']])
@@ -183,7 +194,8 @@ def pack_manage():
 def pack_append():
     try: uid=verified_user(request.form.get('initData',''))
     except Exception: return jsonify(error='請從 Telegram 重新開啟'),401
-    name=request.form.get('name','').strip().rstrip('/').split('/')[-1]
+    try: name=pack_name(request.form.get('name',''))
+    except ValueError: return jsonify(error='表情包連結無效'),400
     f=request.files.get('sticker')
     if not f: return jsonify(error='請選擇 WEBM 表情'),400
     blob=f.read(262145)
@@ -202,8 +214,8 @@ def pack_download():
     data=request.get_json(silent=True) or {}
     try: uid=verified_user(data.get('initData',''))
     except Exception: return jsonify(error='請從 Telegram 重新開啟'),401
-    name=str(data.get('name','')).strip().rstrip('/').split('/')[-1]
     try:
+        name=pack_name(str(data.get('name','')))
         username=telegram('getMe',{})['result']['username']
         if not name.startswith('e17_'+str(uid)+'_') or not name.endswith('_by_'+username): return jsonify(error='僅支援下載本人新版表情包'),403
         pack=telegram('getStickerSet',{'name':name})['result']
@@ -221,77 +233,168 @@ def pack_download():
         return send_file(out,mimetype='application/zip',as_attachment=True,download_name='17-pack.zip')
     except Exception: return jsonify(error='整包下載失敗'),422
 
-# V7 native chat interface. Existing Mini App routes remain unchanged.
+# Native Telegram interaction. The advanced animation studio remains a separate Mini App.
+def pack_name(value):
+    value=value.strip().rstrip('/').split('/')[-1].split('?')[0]
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,63}',value): raise ValueError('Invalid pack name')
+    return value
+
+def new_pack_name(uid,bot):
+    prefix='e17_'+str(uid)+'_'
+    suffix='_by_'+bot
+    length=min(12,64-len(prefix)-len(suffix))
+    if length<6: raise ValueError('Bot username too long')
+    return prefix+secrets.token_hex(6)[:length]+suffix
+
+def owns_pack(uid,name,bot):
+    return name.lower().startswith('e17_'+str(uid)+'_') and name.lower().endswith('_by_'+bot.lower())
+
+def copy_pack(uid,source,bot):
+    items=source['stickers']
+    if not 1<=len(items)<=40: raise MediaError('目前每次最多複製40款')
+    new=new_pack_name(uid,bot)
+    stickers=[{'sticker':x['file_id'],'format':'video' if x.get('is_video') else 'animated' if x.get('is_animated') else 'static','emoji_list':[x.get('emoji') or '✨']} for x in items]
+    telegram('createNewStickerSet',{'user_id':uid,'name':new,'title':(source['title']+' 副本')[:64],'stickers':stickers,'sticker_type':'custom_emoji'})
+    return new
+
+MENU={
+    '✨ 動態表情':'emoji','🖼 一般貼圖':'sticker','✂️ AI 圖片去背':'ai',
+    '📦 建立表情包':'new','➕ 追加表情':'append','📋 管理表情包':'packs',
+    '📁 複製表情包':'copy','⬇️ 整包下載':'download','🎨 進階動畫工坊':'studio',
+    '取消':'cancel'
+}
+_chat_states={}
+_recent_packs={}
+def store_state(uid, mode, detail=''):
+    if len(_chat_states)>=500 and uid not in _chat_states:
+        _chat_states.pop(next(iter(_chat_states)))
+    _chat_states[uid]=(mode,detail,time.monotonic()+900)
+def read_state(uid):
+    state=_chat_states.get(uid)
+    if state and state[2]>time.monotonic(): return state[:2]
+    _chat_states.pop(uid,None)
+    return ('','')
+def remember_pack(uid,name):
+    if len(_recent_packs)>=500 and uid not in _recent_packs: _recent_packs.pop(next(iter(_recent_packs)))
+    items=_recent_packs.setdefault(uid,[])
+    if name in items: items.remove(name)
+    items.insert(0,name)
+    del items[10:]
+
 def native_message(msg):
-    uid=msg['from']['id']
-    chat=msg['chat']['id']
-    parts=msg.get('text','').split(maxsplit=1)
-    cmd=parts[0].split('@')[0] if parts else ''
+    uid=msg['from']['id']; chat=msg['chat']['id']
+    raw=msg.get('text') or msg.get('caption') or ''
+    parts=raw.strip().split(maxsplit=1)
+    cmd=parts[0].split('@')[0].lower() if parts else ''
     arg=parts[1].strip() if len(parts)>1 else ''
-    def reply(body):
-        telegram('sendMessage',{'chat_id':chat,'text':body,'reply_markup':{'inline_keyboard':[[{'text':'進階動畫工坊','web_app':{'url':STUDIO_URL}}]]}})
-    def pack_name(value):
-        return value.rstrip('/').split('/')[-1]
+    def reply(body,studio=False):
+        keyboard=[[{'text':a},{'text':b}] for a,b in (
+            ('✨ 動態表情','🖼 一般貼圖'),('✂️ AI 圖片去背','📦 建立表情包'),
+            ('➕ 追加表情','📋 管理表情包'),('📁 複製表情包','⬇️ 整包下載'),
+            ('🎨 進階動畫工坊','取消'))]
+        markup={'inline_keyboard':[[{'text':'開啟進階動畫工坊','web_app':{'url':STUDIO_URL}}]]} if studio else {'keyboard':keyboard,'resize_keyboard':True,'is_persistent':True}
+        return telegram('sendMessage',{'chat_id':chat,'text':body,'reply_markup':markup})
+    def bot_name(): return telegram('getMe',{})['result']['username']
     def owned(name):
-        bot=telegram('getMe',{})['result']['username']
-        return name.startswith('e17_'+str(uid)+'_') and name.endswith('_by_'+bot)
-    if cmd in ('/start','/help','/templates','/studio'):
-        return reply('拾柒表情工坊 V7\n直接傳送照片、影片或 GIF 轉換表情。\n/new 名稱：建立表情包（回覆素材）\n/append 表情包連結：追加（回覆素材）\n/packs 表情包連結：查看\n/copy 表情包連結：複製本人表情包\n/delete 表情包連結 序號：刪除\n/download 表情包連結：下載')
-    if cmd in ('/packs','/copy','/delete','/download'):
-        if not arg: return reply('請在指令後輸入表情包連結。')
-        a=arg.split()
-        name=pack_name(a[0])
-        if not owned(name): return reply('僅支援本人在工坊建立的表情包。')
+        if not owns_pack(uid,name,bot_name()): raise MediaError('僅能修改本人透過此工坊建立的表情包')
+    def media_of(m):
+        media=next((m[k] for k in ('animation','video','document','sticker') if m.get(k)),None)
+        if not media and m.get('photo'): media=m['photo'][-1]
+        return media
+    def fetch_media(media):
+        if media.get('file_size',0)>MAX_INPUT: raise MediaError('檔案不可超過16 MB')
+        return native_file(media['file_id'])
+    def perform_pack(mode,name,extra=''):
+        name=pack_name(name)
+        if mode!='packs': owned(name)
         pack=telegram('getStickerSet',{'name':name})['result']
         items=pack['stickers']
-        if cmd=='/packs': return reply(pack['title']+'：'+str(len(items))+' 款\nhttps://t.me/addemoji/'+name)
-        if cmd=='/delete':
-            if len(a)!=2 or not a[1].isdigit() or not 1<=int(a[1])<=len(items) or len(items)<=1: return reply('請指定有效序號，至少保留一款。')
-            telegram('deleteStickerFromSet',{'sticker':items[int(a[1])-1]['file_id']})
-            return reply('已刪除指定表情。')
-        if cmd=='/copy':
-            if len(items)>40: return reply('目前最多複製 40 款。')
-            bot=telegram('getMe',{})['result']['username']
-            new='e17_'+str(uid)+'_'+secrets.token_hex(6)+'_by_'+bot
-            stickers=[{'sticker':x['file_id'],'format':'video' if x.get('is_video') else 'animated' if x.get('is_animated') else 'static','emoji_list':[x.get('emoji') or '✨']} for x in items]
-            telegram('createNewStickerSet',{'user_id':uid,'name':new,'title':(pack['title']+' 副本')[:64],'stickers':stickers,'sticker_type':'custom_emoji'})
-            return reply('已複製：https://t.me/addemoji/'+new)
-        if len(items)>40: return reply('目前最多下載 40 款。')
+        if mode=='packs':
+            return reply(pack['title']+' · '+str(len(items))+' 款\nhttps://t.me/addemoji/'+name+'\n重新命名：/rename '+name+' 新名稱\n刪除指定表情：/delete '+name+' 序號')
+        if mode=='rename':
+            if not extra.strip(): raise MediaError('請輸入新名稱')
+            telegram('setStickerSetTitle',{'name':name,'title':extra[:64]})
+            return reply('表情包已重新命名')
+        if mode=='delete':
+            if not extra.isdigit() or not 1<=int(extra)<=len(items) or len(items)<=1: raise MediaError('請指定有效序號，且至少保留一款')
+            telegram('deleteStickerFromSet',{'sticker':items[int(extra)-1]['file_id']})
+            return reply('指定表情已刪除')
+        if mode=='copy':
+            new=copy_pack(uid,pack,bot_name()); remember_pack(uid,new)
+            return reply('複製完成：https://t.me/addemoji/'+new)
+        if len(items)>40: raise MediaError('目前最多下載40款')
         out=io.BytesIO()
         with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
             for i,x in enumerate(items):
                 ext='webm' if x.get('is_video') else 'tgs' if x.get('is_animated') else 'webp'
-                z.writestr(str(i+1).zfill(3)+'.'+ext,native_file(x['file_id']))
+                z.writestr(f'{i+1:03}.{ext}',native_file(x['file_id']))
+                if out.tell()>20*1024*1024: raise MediaError('整包超過20 MB')
         return native_document(chat,out.getvalue(),'17-pack.zip','application/zip')
-    source=msg.get('reply_to_message',{}) if cmd in ('/new','/append') else msg
-    media=next((source[k] for k in ('animation','video','document','sticker') if source.get(k)),None)
-    if not media and source.get('photo'): media=source['photo'][-1]
-    if not media:
-        if cmd: return reply('請先傳送素材，再回覆該素材輸入指令。')
-        return
-    if media.get('file_size',0)>16*1024*1024: return reply('檔案不可超過 16MB。')
-    blob=native_file(media['file_id'])
-    with tempfile.TemporaryDirectory() as d:
-        p=pathlib.Path(d); src=p/'input'; src.write_bytes(blob); out=p/'emoji.webm'
-        for crf in (40,48,55):
-            subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(),'-y','-loglevel','error','-i',str(src),'-t','3','-vf','fps=30,scale=100:100:force_original_aspect_ratio=decrease,format=rgba,pad=100:100:(ow-iw)/2:(oh-ih)/2:color=black@0','-an','-c:v','libvpx-vp9','-pix_fmt','yuva420p','-auto-alt-ref','0','-b:v','0','-crf',str(crf),'-threads','2',str(out)],check=True,timeout=25)
-            if out.stat().st_size<=262144: break
-        if out.stat().st_size>262144: return reply('轉換後檔案過大。')
-        result=out.read_bytes()
-    if cmd in ('/new','/append'):
-        if not arg: return reply('請輸入名稱或表情包連結。')
-        if cmd=='/append' and not owned(pack_name(arg)): return reply('只能追加本人表情包。')
-        st={'sticker':upload_emoji(uid,result),'format':'video','emoji_list':['✨']}
-        if cmd=='/new':
-            bot=telegram('getMe',{})['result']['username']
-            name='e17_'+str(uid)+'_'+secrets.token_hex(6)+'_by_'+bot
-            telegram('createNewStickerSet',{'user_id':uid,'name':name,'title':arg[:64],'stickers':[st],'sticker_type':'custom_emoji'})
+    if cmd in ('/start','/help','/templates','/studio') or raw== '🎨 進階動畫工坊':
+        _chat_states.pop(uid,None)
+        if cmd in ('/studio','/templates') or raw=='🎨 進階動畫工坊':
+            return reply('完整模板、文字、配色及動畫調整都在進階工坊。',True)
+        return reply('拾柒表情工坊 V7\n直接傳送照片、影片、GIF 或貼圖即可轉為動態表情。\n也可使用下方選單建立／追加／管理表情包。\n使用 /new 名稱、/append 連結 回覆素材可快速操作。')
+    if cmd=='/cancel' or raw=='取消':
+        _chat_states.pop(uid,None); return reply('已取消目前操作。')
+    action=MENU.get(raw) or (cmd[1:] if cmd.startswith('/') else '')
+    if raw in MENU: arg=''
+    mode,detail=read_state(uid)
+    media=media_of(msg) or (media_of(msg.get('reply_to_message',{})) if action else None)
+    if action in ('emoji','sticker','ai','png','webp','gif','video_sticker'):
+        mode=action; detail=''
+        if not media:
+            store_state(uid,mode)
+            return reply('請傳送要處理的素材。去背模式僅接受圖片。')
+    elif action in ('new','append'):
+        mode=action; detail=arg
+        if not detail:
+            store_state(uid,mode+'_input')
+            return reply('請輸入新表情包名稱。' if mode=='new' else '請貼上本人表情包連結。')
+        if not media:
+            if mode=='append': owned(pack_name(detail))
+            store_state(uid,mode,detail); return reply('請傳送要加入的素材。')
+    elif action in ('packs','copy','download','rename','delete'):
+        if arg:
+            a=arg.split(maxsplit=1)
+            _chat_states.pop(uid,None)
+            return perform_pack(action,a[0],a[1] if len(a)>1 else '')
+        store_state(uid,action+'_input')
+        recent=_recent_packs.get(uid,[])
+        return reply('請貼上表情包連結。'+ ('\n近期表情包：\n'+'\n'.join('https://t.me/addemoji/'+n for n in recent) if recent else ''))
+    elif action:
+        return reply('不支援此指令，請使用下方選單。')
+    elif mode.endswith('_input') and raw and not media:
+        mode=mode[:-6]
+        if mode in ('new','append'):
+            if mode=='append': owned(pack_name(raw))
+            store_state(uid,mode,raw[:200]); return reply('請傳送要加入的素材。')
+        _chat_states.pop(uid,None)
+        a=raw.split(maxsplit=1); return perform_pack(mode,a[0],a[1] if len(a)>1 else '')
+    elif not media:
+        if raw.startswith(('https://t.me/addemoji/','https://t.me/addstickers/')):
+            return perform_pack('packs',raw)
+        return reply('請選擇功能，或直接傳送素材。')
+    if not media or mode.endswith('_input'): return reply('請先輸入名稱或連結。')
+    mode=mode or 'emoji'
+    if mode=='append': owned(pack_name(detail))
+    # Once a media step succeeds, clear the session; the pack link remains usable.
+    reply('正在處理素材…')
+    source=fetch_media(media)
+    if mode in ('new','append'):
+        blob,_,_=convert_media(source,'emoji')
+        st={'sticker':upload_emoji(uid,blob),'format':'video','emoji_list':['✨']}
+        if mode=='new':
+            name=new_pack_name(uid,bot_name())
+            telegram('createNewStickerSet',{'user_id':uid,'name':name,'title':detail[:64],'stickers':[st],'sticker_type':'custom_emoji'})
         else:
-            name=pack_name(arg)
+            name=pack_name(detail)
             telegram('addStickerToSet',{'user_id':uid,'name':name,'sticker':st})
+        remember_pack(uid,name); _chat_states.pop(uid,None)
         return reply('已完成：https://t.me/addemoji/'+name)
-    native_document(chat,result,'17-emoji.webm','video/webm')
-    return reply('轉換完成。回覆原始素材輸入 /new 名稱 或 /append 表情包連結。')
+    blob,filename,mime=convert_media(source,'png' if mode=='ai' else mode,'ai' if mode=='ai' else '')
+    native_document(chat,blob,filename,mime); _chat_states.pop(uid,None)
+    return reply('處理完成。可下載成品，或回覆原素材使用 /new 名稱 建立表情包。')
 
 def native_file(fid):
     path=telegram('getFile',{'file_id':fid})['result']['file_path']
@@ -306,3 +409,6 @@ def native_document(chat,blob,filename,mime):
     req=urllib.request.Request('https://api.telegram.org/bot'+os.environ['BOT_TOKEN']+'/sendDocument',data=body,headers={'Content-Type':'multipart/form-data; boundary='+boundary})
     with urllib.request.urlopen(req,timeout=20) as res:
         return json.load(res)
+
+threading.Thread(target=job_worker,daemon=True).start()
+threading.Thread(target=register_bot,daemon=True).start()
