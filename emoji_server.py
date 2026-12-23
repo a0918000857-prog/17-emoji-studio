@@ -1,4 +1,4 @@
-import io, os, subprocess, tempfile, zipfile, pathlib, json, re, queue
+import io, os, subprocess, tempfile, zipfile, pathlib, json, re, unicodedata
 from emoji_features import convert_media, MediaError, MAX_INPUT
 from flask import Flask, request, send_file, jsonify
 from PIL import Image
@@ -53,16 +53,15 @@ def telegram(method, data):
         print('Telegram '+method+' failed '+type(e).__name__,flush=True)
         raise RuntimeError('Telegram connection error') from None
 
-START_TEXT='拾柒表情工坊 V7.0\n請選擇下方功能，或直接傳送照片、影片、GIF。\n也可使用進階動畫工坊。'
+START_TEXT='拾柒表情工坊 V7.0.2\n請選擇下方功能，或直接傳送照片、影片、GIF。\n也可使用進階動畫工坊。'
 def main_keyboard():
     return {'keyboard':[[{'text':a},{'text':b}] for a,b in (
         ('✨ 動態表情','🖼 一般貼圖'),('✂️ AI 圖片去背','📦 建立表情包'),
         ('➕ 追加表情','📋 管理表情包'),('📁 複製表情包','⬇️ 整包下載'),
         ('🎨 進階動畫工坊','取消'))], 'resize_keyboard':True}
 
-# Process slow conversions away from the HTTP worker. Bounded and deduplicated
-# within the running instance; no extra Render services or persistent database.
-_jobs=queue.Queue(maxsize=12)
+# Process each authorized update in the live request. The free Render instance
+# previously acknowledged queued updates without reliably executing background jobs.
 _seen={}
 _job_lock=__import__('threading').Lock()
 
@@ -70,16 +69,13 @@ def process_message(msg):
     chat=msg.get('chat',{})
     try:
         native_message(msg)
+        print('Telegram native message handled',flush=True)
     except Exception as e:
+        print('Telegram native message failed '+type(e).__name__,flush=True)
         try:
             telegram('sendMessage',{'chat_id':chat['id'],'text':str(e) if isinstance(e,MediaError) else '處理失敗，請確認格式、權限或稍後重試。'})
-        except Exception: print('Telegram error reply failed',flush=True)
-
-def job_worker():
-    while True:
-        msg=_jobs.get()
-        try: process_message(msg)
-        finally: _jobs.task_done()
+        except Exception:
+            print('Telegram error reply failed',flush=True)
 
 @app.post('/telegram/webhook')
 def telegram_webhook():
@@ -120,10 +116,9 @@ def telegram_webhook():
             # Official webhook-response mechanism: Telegram itself sends the response.
             print('Telegram start reply using webhook response fallback',flush=True)
             return jsonify(method='sendMessage',**params)
-    try: _jobs.put_nowait(msg)
-    except queue.Full:
-        with _job_lock: _seen.pop(update_id,None)
-        return '',503
+    # Menu presses, title/link prompts, media conversions and pack operations
+    # now actually complete before acknowledging the update to Telegram.
+    process_message(msg)
     return '',200
 
 @app.get('/telegram/setup')
@@ -314,6 +309,9 @@ MENU={
     '📁 複製表情包':'copy','⬇️ 整包下載':'download','🎨 進階動畫工坊':'studio',
     '取消':'cancel'
 }
+def menu_key(text):
+    return ' '.join(unicodedata.normalize('NFKC',text).replace('\ufe0f','').split())
+_NORMAL_MENU={menu_key(k):v for k,v in MENU.items()}
 _chat_states={}
 _recent_packs={}
 def store_state(uid, mode, detail=''):
@@ -335,6 +333,7 @@ def remember_pack(uid,name):
 def native_message(msg):
     uid=msg['from']['id']; chat=msg['chat']['id']
     raw=msg.get('text') or msg.get('caption') or ''
+    selected=_NORMAL_MENU.get(menu_key(raw))
     parts=raw.strip().split(maxsplit=1)
     cmd=parts[0].split('@')[0].lower() if parts else ''
     arg=parts[1].strip() if len(parts)>1 else ''
@@ -381,15 +380,15 @@ def native_message(msg):
                 z.writestr(f'{i+1:03}.{ext}',native_file(x['file_id']))
                 if out.tell()>20*1024*1024: raise MediaError('整包超過20 MB')
         return native_document(chat,out.getvalue(),'17-pack.zip','application/zip')
-    if cmd in ('/start','/help','/templates','/studio') or raw== '🎨 進階動畫工坊':
+    if cmd in ('/start','/help','/templates','/studio') or selected=='studio':
         _chat_states.pop(uid,None)
-        if cmd in ('/studio','/templates') or raw=='🎨 進階動畫工坊':
+        if cmd in ('/studio','/templates') or selected=='studio':
             return reply('完整模板、文字、配色及動畫調整都在進階工坊。',True)
         return reply('拾柒表情工坊 V7\n直接傳送照片、影片、GIF 或貼圖即可轉為動態表情。\n也可使用下方選單建立／追加／管理表情包。\n使用 /new 名稱、/append 連結 回覆素材可快速操作。')
-    if cmd=='/cancel' or raw=='取消':
+    if cmd=='/cancel' or selected=='cancel':
         _chat_states.pop(uid,None); return reply('已取消目前操作。')
-    action=MENU.get(raw) or (cmd[1:] if cmd.startswith('/') else '')
-    if raw in MENU: arg=''
+    action=selected or (cmd[1:] if cmd.startswith('/') else '')
+    if selected: arg=''
     mode,detail=read_state(uid)
     media=media_of(msg) or (media_of(msg.get('reply_to_message',{})) if action else None)
     if action in ('emoji','sticker','ai','png','webp','gif','video_sticker'):
@@ -458,8 +457,17 @@ def native_document(chat,blob,filename,mime):
     boundary=secrets.token_hex(24)
     body=('--'+boundary+'\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n'+str(chat)+'\r\n--'+boundary+'\r\nContent-Disposition: form-data; name="document"; filename="'+filename+'"\r\nContent-Type: '+mime+'\r\n\r\n').encode()+blob+('\r\n--'+boundary+'--\r\n').encode()
     req=urllib.request.Request('https://api.telegram.org/bot'+os.environ['BOT_TOKEN']+'/sendDocument',data=body,headers={'Content-Type':'multipart/form-data; boundary='+boundary})
-    with urllib.request.urlopen(req,timeout=20) as res:
-        return json.load(res)
+    try:
+        with urllib.request.urlopen(req,timeout=20) as res:
+            result=json.load(res)
+            if not result.get('ok'): raise RuntimeError('Telegram rejected document')
+            print('Telegram sendDocument accepted',flush=True)
+            return result
+    except urllib.error.HTTPError as e:
+        print('Telegram sendDocument failed HTTP '+str(e.code),flush=True)
+        raise RuntimeError('Telegram rejected document') from None
+    except Exception as e:
+        print('Telegram sendDocument failed '+type(e).__name__,flush=True)
+        raise RuntimeError('Telegram document delivery failed') from None
 
-threading.Thread(target=job_worker,daemon=True).start()
 threading.Thread(target=register_bot,daemon=True).start()
